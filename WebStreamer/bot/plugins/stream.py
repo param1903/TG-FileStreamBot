@@ -1,16 +1,275 @@
 # This file is a part of TG-FileStreamBot
-# Coding : Jyothis Jayanth [@EverythingSuckz]
+# Enhanced: Works in authorized Channels and Groups owned/administered by configured owners
 
+import os
 import logging
-from pyrogram import filters, errors
-from WebStreamer.vars import Var
+import time
+import hmac
+import hashlib
 from urllib.parse import quote_plus
+import pyrogram.utils
+
+# 64-bit Telegram channel ID compatibility fix
+pyrogram.utils.MIN_CHANNEL_ID = -1009999999999
+
+from pyrogram import filters, Client, errors
+from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, ChatMemberUpdated, CallbackQuery
+from pyrogram.enums import ParseMode
+
+from WebStreamer.vars import Var
 from WebStreamer.bot import StreamBot, logger
-from WebStreamer.utils import get_hash, get_name
-from pyrogram.enums.parse_mode import ParseMode
-from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
+from WebStreamer.utils import get_name
+from WebStreamer.utils.link_store import issue_token, revoke_link, trust_ip, get_last_ip, decrement_download
 
 
+def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False, stream_label: str = "🎬 Stream") -> InlineKeyboardMarkup:
+    if revoked:
+        return InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔄 Regenerate Link", callback_data=f"regen:{msg_id}")]]
+        )
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(stream_label, url=stream_link),
+                InlineKeyboardButton("🚀 Download", url=stream_link),
+            ],
+            [
+                InlineKeyboardButton("🚫 Revoke Link", callback_data=f"revoke:{msg_id}"),
+                InlineKeyboardButton("🔄 Regenerate", callback_data=f"regen:{msg_id}"),
+            ],
+        ]
+    )
+
+OWNER_IDS = Var.OWNER_IDS
+AUTH_CHATS_FILE = "/home/ubuntu/filestream/authorized_chats.txt"
+
+# In-memory set of verified chat IDs
+authorized_chats = set()
+
+# Pre-populate with configured BIN_CHANNEL
+if Var.BIN_CHANNEL:
+    try:
+        authorized_chats.add(int(Var.BIN_CHANNEL))
+    except Exception:
+        pass
+
+# Load previously verified chats from disk
+def load_authorized_chats():
+    if os.path.exists(AUTH_CHATS_FILE):
+        try:
+            with open(AUTH_CHATS_FILE, "r") as f:
+                for line in f:
+                    cid = line.strip()
+                    if cid and not cid.startswith("#"):
+                        authorized_chats.add(int(cid))
+            logger.info(f"Loaded {len(authorized_chats)} authorized chats from {AUTH_CHATS_FILE}")
+        except Exception as e:
+            logger.warning(f"Could not load {AUTH_CHATS_FILE}: {e}")
+
+load_authorized_chats()
+
+def save_authorized_chat(chat_id: int):
+    authorized_chats.add(chat_id)
+    try:
+        existing = set()
+        if os.path.exists(AUTH_CHATS_FILE):
+            with open(AUTH_CHATS_FILE, "r") as f:
+                existing = {line.strip() for line in f if line.strip()}
+        if str(chat_id) not in existing:
+            with open(AUTH_CHATS_FILE, "a") as f:
+                f.write(f"{chat_id}\n")
+            logger.info(f"Saved chat {chat_id} to {AUTH_CHATS_FILE}")
+    except Exception as e:
+        logger.warning(f"Could not save authorized chat {chat_id}: {e}")
+
+def remove_authorized_chat(chat_id: int):
+    authorized_chats.discard(chat_id)
+    try:
+        if os.path.exists(AUTH_CHATS_FILE):
+            with open(AUTH_CHATS_FILE, "r") as f:
+                lines = [line for line in f if line.strip() != str(chat_id)]
+            with open(AUTH_CHATS_FILE, "w") as f:
+                f.writelines(lines)
+    except Exception as e:
+        logger.warning(f"Could not remove authorized chat {chat_id}: {e}")
+
+
+async def is_owner_chat(bot: Client, chat_id: int) -> bool:
+    """Verifies if the chat is authorized or if an authorized owner is an admin/creator."""
+    if chat_id in authorized_chats or chat_id == Var.BIN_CHANNEL:
+        return True
+
+    try:
+        async for admin in bot.get_chat_administrators(chat_id):
+            if admin.user and admin.user.id in OWNER_IDS:
+                save_authorized_chat(chat_id)
+                logger.info(f"Chat {chat_id} verified: Admin {admin.user.id} ({admin.user.first_name}) is an authorized owner")
+                return True
+    except errors.ChatAdminRequired:
+        for oid in OWNER_IDS:
+            try:
+                m = await bot.get_chat_member(chat_id, oid)
+                if m:
+                    save_authorized_chat(chat_id)
+                    logger.info(f"Chat {chat_id} verified: Owner {oid} is in chat")
+                    return True
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"Error checking administrators in {chat_id}: {e}")
+
+    return False
+
+
+# ========================================================
+# 1. BOT MEMBERSHIP EVENT (AUTO-DETECT OWNER INVITE)
+# ========================================================
+@StreamBot.on_chat_member_updated()
+async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
+    if update.new_chat_member and update.new_chat_member.user.is_self:
+        chat = update.chat
+        added_by = update.from_user.id if update.from_user else 0
+        logger.info(f"Bot membership updated in {chat.type}: {chat.title} ({chat.id}) by user {added_by}")
+
+        # Strict Rule: Must be added directly by an authorized owner (OWNER_IDS)
+        # In broadcast channels where from_user may be None, verify owner is admin
+        is_added_by_owner = added_by in OWNER_IDS
+        is_channel_owned = (chat.type.name == "CHANNEL" and added_by == 0 and await is_owner_chat(bot, chat.id))
+
+        if is_added_by_owner or is_channel_owned:
+            save_authorized_chat(chat.id)
+            logger.info(f"✅ Chat {chat.title} ({chat.id}) authorized by owner!")
+            try:
+                await bot.send_message(
+                    chat.id,
+                    "✅ <b>FileStream Bot Activated!</b>\nAdded by Owner. All files posted here will automatically receive direct streaming links.",
+                    parse_mode=ParseMode.HTML
+                )
+            except Exception:
+                pass
+        else:
+            logger.warning(f"⛔ Bot was added by unauthorized user {added_by} to {chat.title} ({chat.id}). Leaving...")
+            try:
+                await bot.send_message(
+                    chat.id,
+                    "⛔ <b>Unauthorized:</b> This bot is private and only operates in chats where its owner is an administrator.",
+                    parse_mode=ParseMode.HTML
+                )
+                await bot.leave_chat(chat.id)
+            except Exception as e:
+                logger.error(f"Error leaving unauthorized chat {chat.id}: {e}")
+
+
+# ========================================================
+# 2. OWNER MANUAL /auth COMMAND
+# ========================================================
+@StreamBot.on_message(filters.command(["auth", "authorize"]) & (filters.channel | filters.group))
+async def manual_auth_handler(bot: Client, m: Message):
+    user_id = m.from_user.id if m.from_user else 0
+    if user_id not in OWNER_IDS:
+        return
+
+    save_authorized_chat(m.chat.id)
+    await m.reply_text(
+        f"✅ <b>Chat Authorized!</b>\n<code>{m.chat.title}</code> (<code>{m.chat.id}</code>) is now authorized to generate file links.",
+        parse_mode=ParseMode.HTML,
+        quote=True
+    )
+    logger.info(f"Owner {user_id} manually authorized chat: {m.chat.title} ({m.chat.id})")
+
+
+@StreamBot.on_message(filters.command(["unauth", "deauthorize"]) & (filters.channel | filters.group))
+async def manual_unauth_handler(bot: Client, m: Message):
+    user_id = m.from_user.id if m.from_user else 0
+    if user_id not in OWNER_IDS:
+        return
+
+    remove_authorized_chat(m.chat.id)
+    await m.reply_text(
+        f"❌ <b>Chat Deauthorized!</b>\nLeaving chat...",
+        parse_mode=ParseMode.HTML,
+        quote=True
+    )
+    try:
+        await bot.leave_chat(m.chat.id)
+    except Exception:
+        pass
+
+
+# ========================================================
+# 3. CHANNELS & GROUPS MEDIA HANDLER
+# ========================================================
+@StreamBot.on_message(
+    (filters.channel | filters.group)
+    & (
+        filters.document
+        | filters.video
+        | filters.audio
+        | filters.animation
+        | filters.voice
+        | filters.video_note
+        | filters.photo
+    ),
+    group=1,
+)
+async def channel_or_group_receive_handler(bot: Client, m: Message):
+    chat_title = m.chat.title or "Unknown Chat"
+    sender_id = m.from_user.id if m.from_user else 0
+
+    # Auto-authorize if message was posted directly by an owner
+    if sender_id in OWNER_IDS:
+        save_authorized_chat(m.chat.id)
+
+    # Check if chat is authorized or owned by an authorized owner
+    if not (m.chat.id in authorized_chats or m.chat.id == Var.BIN_CHANNEL):
+        if not await is_owner_chat(bot, m.chat.id):
+            logger.warning(f"Unauthorized media in {chat_title} ({m.chat.id}). Ignoring...")
+            return
+
+    try:
+        # If media was posted directly in the storage BIN_CHANNEL, reuse it directly
+        if m.chat.id == Var.BIN_CHANNEL:
+            log_msg = m
+        else:
+            log_msg = await m.forward(chat_id=Var.BIN_CHANNEL)
+
+        file_hash = issue_token(log_msg.id, Var.HASH_LENGTH)
+        file_name = quote_plus(get_name(m))
+        stream_link = f"{Var.URL}{log_msg.id}/{file_name}?hash={file_hash}"
+
+        buttons = _build_link_markup(log_msg.id, stream_link, revoked=False, stream_label="🎬 Stream Online")
+
+        # In Channels: Try editing message reply markup first
+        if m.chat.type.name == "CHANNEL":
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=m.chat.id,
+                    message_id=m.id,
+                    reply_markup=buttons
+                )
+                logger.info(f"Attached inline buttons to channel message {m.id} in {chat_title}")
+                return
+            except errors.MessageNotModified:
+                return
+            except Exception as edit_err:
+                logger.warning(f"Could not edit channel message: {edit_err}. Replying instead...")
+
+        # In Groups: Reply directly to the message
+        await m.reply_text(
+            text=f"🔗 <b>Direct Link:</b> <code>{stream_link}</code>",
+            quote=True,
+            parse_mode=ParseMode.HTML,
+            reply_markup=buttons
+        )
+        logger.info(f"Replied with link to message {m.id} in {chat_title}")
+
+    except Exception as e:
+        logger.error(f"Error processing media in {chat_title} ({m.chat.id}): {e}", exc_info=True)
+
+
+# ========================================================
+# 4. PERSONAL DM HANDLER (STRICT ANTI-ABUSE)
+# ========================================================
 @StreamBot.on_message(
     filters.private
     & (
@@ -25,30 +284,130 @@ from pyrogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton
     ),
     group=4,
 )
-async def media_receive_handler(_, m: Message):
-    if Var.ALLOWED_USERS and not ((str(m.from_user.id) in Var.ALLOWED_USERS) or (m.from_user.username in Var.ALLOWED_USERS)):
-        return await m.reply("You are not <b>allowed to use</b> this <a href='https://github.com/EverythingSuckz/TG-FileStreamBot'>bot</a>.", quote=True)
-    log_msg = await m.forward(chat_id=Var.BIN_CHANNEL)
-    file_hash = get_hash(log_msg, Var.HASH_LENGTH)
-    stream_link = f"{Var.URL}{log_msg.id}/{quote_plus(get_name(m))}?hash={file_hash}"
-    short_link = f"{Var.URL}{file_hash}{log_msg.id}"
-    logger.info(f"Generated link: {stream_link} for {m.from_user.first_name}")
+async def private_receive_handler(bot: Client, m: Message):
+    user_id = m.from_user.id if m.from_user else 0
+    username = str(m.from_user.username) if (m.from_user and m.from_user.username) else ""
+
+    is_allowed = (user_id in OWNER_IDS) or (Var.ALLOWED_USERS and (str(user_id) in Var.ALLOWED_USERS or username in Var.ALLOWED_USERS))
+
+    if not is_allowed:
+        logger.warning(f"Unauthorized DM from {m.from_user.first_name if m.from_user else 'unknown'} (ID: {user_id}). Blocked.")
+        return await m.reply_text(
+            "⛔ <b>Access Denied:</b> This bot is private and only generates links for files posted inside authorized channels and groups.",
+            quote=True,
+            parse_mode=ParseMode.HTML
+        )
+
+    # Allowed Owner private link generation
     try:
+        log_msg = await m.forward(chat_id=Var.BIN_CHANNEL)
+        file_hash = issue_token(log_msg.id, Var.HASH_LENGTH)
+        file_name = quote_plus(get_name(m))
+        stream_link = f"{Var.URL}{log_msg.id}/{file_name}?hash={file_hash}"
+        short_link = f"{Var.URL}{file_hash}{log_msg.id}"
+
         await m.reply_text(
-            text="<code>{}</code>\n(<a href='{}'>shortened</a>)".format(
-                stream_link, short_link
-            ),
+            text=f"<code>{stream_link}</code>\n\nShortened: {short_link}",
             quote=True,
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("Open", url=stream_link)]]
-            ),
+            reply_markup=_build_link_markup(log_msg.id, stream_link, revoked=False, stream_label="🎬 Stream"),
         )
-    except errors.ButtonUrlInvalid:
-        await m.reply_text(
-            text="<code>{}</code>\n\nshortened: {})".format(
-                stream_link, short_link
-            ),
-            quote=True,
+        logger.info(f"Generated owner private link: {stream_link}")
+    except Exception as e:
+        logger.error(f"Error in private media handler: {e}", exc_info=True)
+
+
+# ========================================================
+# 5. LINK REVOKE & REGENERATE CALLBACK HANDLER
+# ========================================================
+@StreamBot.on_callback_query(filters.regex(r"^(revoke|regen|trustip):(\d+)$"))
+async def link_manage_callback(bot: Client, cb: CallbackQuery):
+    uid = cb.from_user.id if cb.from_user else 0
+    uname = str(cb.from_user.username) if (cb.from_user and cb.from_user.username) else ""
+    is_allowed = (uid in OWNER_IDS) or (
+        Var.ALLOWED_USERS and (str(uid) in Var.ALLOWED_USERS or uname in Var.ALLOWED_USERS)
+    )
+    if not is_allowed:
+        return await cb.answer("⛔ Only the bot owner can manage links.", show_alert=True)
+
+    action, msg_id_str = cb.data.split(":", 1)
+    msg_id = int(msg_id_str)
+    is_channel = cb.message.chat.type.name == "CHANNEL"
+
+    if action == "trustip":
+        ip = get_last_ip(msg_id)
+        if not ip:
+            return await cb.answer("No IP recorded for this link.", show_alert=True)
+        trust_ip(ip, uid)
+        decrement_download(msg_id)
+        await cb.message.edit_text(
+            f"✅ <b>Trusted IP Added:</b> <code>{ip}</code>\n\n"
+            "<i>Future downloads from this IP won't be counted or trigger alerts.</i>",
             parse_mode=ParseMode.HTML,
         )
+        return await cb.answer(f"✅ Trusted {ip}", show_alert=False)
+
+    if action == "revoke":
+        revoke_link(msg_id)
+        markup = _build_link_markup(msg_id, revoked=True)
+        if is_channel:
+            await cb.message.edit_reply_markup(reply_markup=markup)
+        else:
+            await cb.message.edit_text(
+                "🚫 <b>Link Revoked</b>\n\n<i>Media is still kept in storage. Tap Regenerate to create a new link.</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
+        return await cb.answer("🚫 Link revoked!", show_alert=False)
+
+    # action == "regen"
+    log_msg = await bot.get_messages(Var.BIN_CHANNEL, msg_id)
+    if not log_msg or log_msg.empty:
+        return await cb.answer("❌ Media no longer exists in storage channel.", show_alert=True)
+
+    file_hash = issue_token(msg_id, Var.HASH_LENGTH)
+    file_name = quote_plus(get_name(log_msg))
+    stream_link = f"{Var.URL}{msg_id}/{file_name}?hash={file_hash}"
+    short_link = f"{Var.URL}{file_hash}{msg_id}"
+
+    if is_channel:
+        await cb.message.edit_reply_markup(
+            reply_markup=_build_link_markup(msg_id, stream_link, revoked=False, stream_label="🎬 Stream Online")
+        )
+    elif cb.message.chat.type.name == "PRIVATE":
+        await cb.message.edit_text(
+            f"<code>{stream_link}</code>\n\nShortened: {short_link}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_link_markup(msg_id, stream_link, revoked=False, stream_label="🎬 Stream"),
+        )
+    else:
+        await cb.message.edit_text(
+            f"🔗 <b>Direct Link:</b> <code>{stream_link}</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_build_link_markup(msg_id, stream_link, revoked=False, stream_label="🎬 Stream Online"),
+        )
+    return await cb.answer("🔄 New link generated!", show_alert=False)
+
+
+@StreamBot.on_message(filters.command("trust") & filters.private)
+async def trust_command_handler(bot: Client, m: Message):
+    uid = m.from_user.id if m.from_user else 0
+    uname = str(m.from_user.username) if (m.from_user and m.from_user.username) else ""
+    is_allowed = (uid in OWNER_IDS) or (
+        Var.ALLOWED_USERS and (str(uid) in Var.ALLOWED_USERS or uname in Var.ALLOWED_USERS)
+    )
+    if not is_allowed:
+        return await m.reply_text("⛔ Access denied.", quote=True)
+    exp = int(time.time()) + 600
+    sig = hmac.new(
+        Var.BOT_TOKEN.encode("utf-8"),
+        f"{uid}:{exp}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+    trust_url = f"{Var.URL}trust?u={uid}&exp={exp}&sig={sig}"
+    await m.reply_text(
+        "🛡 <b>Trust Your Device / IP</b>\n\nTap the button below in your browser so downloads from your current IP are ignored by the download-limit alerts (valid for 10 minutes).",
+        quote=True,
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛡 Trust My Current IP", url=trust_url)]]),
+    )

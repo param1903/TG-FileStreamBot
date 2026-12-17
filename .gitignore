@@ -119,3 +119,8 @@ sessions/
 *.session-journal
 .env
 test.py
+
+# Local token database
+*.db
+*.db-wal
+*.db-shm

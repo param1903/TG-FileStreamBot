@@ -1,0 +1,204 @@
+import os
+import secrets
+import sqlite3
+import time
+from typing import Optional, Tuple
+
+DB_PATH = os.environ.get("LINK_STORE_DB", "/home/ubuntu/filestream/link_tokens.db")
+
+
+def _connect() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS link_tokens (
+            message_id INTEGER PRIMARY KEY,
+            token TEXT NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0,
+            download_count INTEGER NOT NULL DEFAULT 0,
+            last_ip TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(link_tokens)").fetchall()}
+    if "download_count" not in cols:
+        conn.execute("ALTER TABLE link_tokens ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0")
+    if "last_ip" not in cols:
+        conn.execute("ALTER TABLE link_tokens ADD COLUMN last_ip TEXT NOT NULL DEFAULT ''")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS download_sessions (
+            message_id INTEGER NOT NULL,
+            token TEXT NOT NULL,
+            client_ip TEXT NOT NULL,
+            last_seen REAL NOT NULL,
+            PRIMARY KEY (message_id, token, client_ip)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trusted_ips (
+            ip TEXT PRIMARY KEY,
+            added_by INTEGER NOT NULL DEFAULT 0,
+            added_at REAL NOT NULL
+        )
+        """
+    )
+    return conn
+
+
+def is_trusted_ip(ip: str) -> bool:
+    clean_ip = (ip or "").strip()
+    if not clean_ip:
+        return False
+    with _connect() as conn:
+        row = conn.execute("SELECT 1 FROM trusted_ips WHERE ip = ?", (clean_ip,)).fetchone()
+    return row is not None
+
+
+def trust_ip(ip: str, added_by: int = 0) -> None:
+    clean_ip = (ip or "").strip()
+    if not clean_ip:
+        return
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO trusted_ips (ip, added_by, added_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(ip) DO UPDATE SET
+                added_by = excluded.added_by,
+                added_at = excluded.added_at
+            """,
+            (clean_ip, added_by, time.time()),
+        )
+
+
+def get_last_ip(message_id: int) -> str:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT last_ip FROM link_tokens WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    return row[0] if row and row[0] else ""
+
+
+def decrement_download(message_id: int) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE link_tokens SET download_count = MAX(0, download_count - 1) WHERE message_id = ?",
+            (message_id,),
+        )
+
+
+def get_token_state(message_id: int) -> Optional[Tuple[str, bool]]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT token, revoked FROM link_tokens WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return row[0], bool(row[1])
+
+
+def issue_token(message_id: int, length: int = 6) -> str:
+    token = secrets.token_hex((length + 1) // 2)[:length]
+    now = time.time()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO link_tokens (message_id, token, revoked, download_count, last_ip, updated_at)
+            VALUES (?, ?, 0, 0, '', ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                token = excluded.token,
+                revoked = 0,
+                download_count = 0,
+                last_ip = '',
+                updated_at = excluded.updated_at
+            """,
+            (message_id, token, now),
+        )
+        conn.execute("DELETE FROM download_sessions WHERE message_id = ?", (message_id,))
+    return token
+
+
+def revoke_link(message_id: int, fallback_token: str = "") -> None:
+    now = time.time()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO link_tokens (message_id, token, revoked, download_count, last_ip, updated_at)
+            VALUES (?, ?, 1, 0, '', ?)
+            ON CONFLICT(message_id) DO UPDATE SET
+                revoked = 1,
+                updated_at = excluded.updated_at
+            """,
+            (message_id, fallback_token, now),
+        )
+
+
+def validate_hash(message_id: int, secure_hash: Optional[str], default_hash: str) -> bool:
+    if not secure_hash:
+        return False
+    state = get_token_state(message_id)
+    if state is not None:
+        token, revoked = state
+        if revoked or not token:
+            return False
+        return secrets.compare_digest(token, secure_hash)
+    return secrets.compare_digest(default_hash, secure_hash)
+
+
+def record_download(
+    message_id: int,
+    token: str,
+    client_ip: str,
+    session_window_sec: int = 300,
+    now: Optional[float] = None,
+) -> Optional[int]:
+    """Record a download session for untrusted IPs. Returns new total download_count if incremented, else None."""
+    ts = now if now is not None else time.time()
+    ip = (client_ip or "unknown").strip()
+    if is_trusted_ip(ip):
+        return None
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO link_tokens (message_id, token, revoked, download_count, last_ip, updated_at)
+            VALUES (?, ?, 0, 0, '', ?)
+            """,
+            (message_id, token, ts),
+        )
+        row = conn.execute(
+            "SELECT last_seen FROM download_sessions WHERE message_id = ? AND token = ? AND client_ip = ?",
+            (message_id, token, ip),
+        ).fetchone()
+        if row is not None and (ts - row[0]) < session_window_sec:
+            conn.execute(
+                "UPDATE download_sessions SET last_seen = ? WHERE message_id = ? AND token = ? AND client_ip = ?",
+                (ts, message_id, token, ip),
+            )
+            return None
+
+        conn.execute(
+            """
+            INSERT INTO download_sessions (message_id, token, client_ip, last_seen)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(message_id, token, client_ip) DO UPDATE SET
+                last_seen = excluded.last_seen
+            """,
+            (message_id, token, ip, ts),
+        )
+        conn.execute(
+            "UPDATE link_tokens SET download_count = download_count + 1, last_ip = ?, updated_at = ? WHERE message_id = ?",
+            (ip, ts, message_id),
+        )
+        new_count = conn.execute(
+            "SELECT download_count FROM link_tokens WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()[0]
+    return int(new_count)

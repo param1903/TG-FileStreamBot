@@ -2,16 +2,23 @@
 # Thanks to Eyaadh <https://github.com/eyaadh>
 
 import re
+import asyncio
+import html
+import hmac
+import hashlib
 import time
 import math
 import logging
 import secrets
 import mimetypes
 from aiohttp import web
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.enums import ParseMode
 from aiohttp.http_exceptions import BadStatusLine
 from WebStreamer.bot import multi_clients, work_loads
 from WebStreamer.server.exceptions import FIleNotFound, InvalidHash
 from WebStreamer import Var, utils, StartTime, __version__, StreamBot
+from WebStreamer.utils import link_store
 
 logger = logging.getLogger("routes")
 
@@ -37,6 +44,40 @@ async def root_route_handler(_):
     )
 
 
+
+@routes.get("/trust")
+async def trust_ip_handler(request: web.Request):
+    uid_str = request.rel_url.query.get("u", "")
+    exp_str = request.rel_url.query.get("exp", "")
+    sig = request.rel_url.query.get("sig", "")
+    try:
+        uid = int(uid_str)
+        exp = int(exp_str)
+    except ValueError:
+        return web.Response(status=400, text="Invalid parameters.")
+    if exp < int(time.time()):
+        return web.Response(status=403, text="Trust link expired. Run /trust in the bot again.")
+    expected = hmac.new(
+        Var.BOT_TOKEN.encode("utf-8"),
+        f"{uid}:{exp}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+    if not secrets.compare_digest(expected, sig):
+        return web.Response(status=403, text="Invalid signature.")
+    client_ip = (
+        request.headers.get("CF-Connecting-IP")
+        or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        or request.remote
+        or ""
+    )
+    if not client_ip:
+        return web.Response(status=400, text="Could not determine client IP.")
+    link_store.trust_ip(client_ip, uid)
+    return web.Response(
+        content_type="text/html",
+        text=f"<h3>Trusted IP Added</h3><p><code>{html.escape(client_ip)}</code> is now trusted for owner/approved downloads and will not trigger download limit alerts.</p>",
+    )
+
 @routes.get(r"/{path:\S+}", allow_head=True)
 async def stream_handler(request: web.Request):
     try:
@@ -58,6 +99,45 @@ async def stream_handler(request: web.Request):
     except Exception as e:
         logger.critical(str(e), exc_info=True)
         raise web.HTTPInternalServerError(text=str(e))
+
+
+def _get_alert_chat_id():
+    for entry in (Var.ALLOWED_USERS or []):
+        if entry.isdigit():
+            return int(entry)
+    return None
+
+
+async def _send_download_alert(message_id: int, file_name: str, count: int, client_ip: str):
+    try:
+        chat_id = _get_alert_chat_id()
+        if chat_id is None:
+            return
+        safe_name = html.escape(file_name or f"file_{message_id}")
+        safe_ip = html.escape(client_ip or "unknown")
+        text = (
+            "⚠️ <b>Download Limit Alert</b>\n\n"
+            f"📄 <b>File:</b> <code>{safe_name}</code>\n"
+            f"🔢 <b>Downloads:</b> {count} (current link)\n"
+            f"🌐 <b>Last IP:</b> <code>{safe_ip}</code>\n\n"
+            "<i>If you didn't expect this, tap Revoke below to disable the link immediately (media stays in storage).</i>"
+        )
+        markup = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🚫 Revoke Link", callback_data=f"revoke:{message_id}"),
+                    InlineKeyboardButton("✅ It Was Me (Trust IP)", callback_data=f"trustip:{message_id}"),
+                ]
+            ]
+        )
+        await StreamBot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
+    except Exception as exc:
+        logger.warning(f"Failed to send download alert for {message_id}: {exc}")
 
 class_cache = {}
 
@@ -82,9 +162,31 @@ async def media_streamer(request: web.Request, message_id: int, secure_hash: str
     logger.debug("after calling get_file_properties")
     
     
-    if utils.get_hash(file_id.unique_id, Var.HASH_LENGTH) != secure_hash:
-        logger.debug(f"Invalid hash for message with ID {message_id}")
+    default_hash = utils.get_hash(file_id.unique_id, Var.HASH_LENGTH)
+    if not link_store.validate_hash(message_id, secure_hash, default_hash):
+        logger.debug(f"Invalid or revoked hash for message with ID {message_id}")
         raise InvalidHash
+
+    if request.method == "GET":
+        client_ip = (
+            request.headers.get("CF-Connecting-IP")
+            or request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            or request.remote
+            or "unknown"
+        )
+        new_count = link_store.record_download(message_id, secure_hash, client_ip)
+        if new_count is not None and new_count > 2:
+            logger.warning(
+                f"Download alert: message_id={message_id} file={file_id.file_name} count={new_count} ip={client_ip}"
+            )
+            asyncio.create_task(
+                _send_download_alert(
+                    message_id,
+                    file_id.file_name or f"file_{message_id}",
+                    new_count,
+                    client_ip,
+                )
+            )
     
     file_size = file_id.file_size
 
