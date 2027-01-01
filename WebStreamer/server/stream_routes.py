@@ -72,11 +72,34 @@ async def trust_ip_handler(request: web.Request):
     )
     if not client_ip:
         return web.Response(status=400, text="Could not determine client IP.")
-    link_store.trust_ip(client_ip, uid)
-    return web.Response(
+    stored_ip = link_store.trust_ip(client_ip, uid)
+    user_agent = (request.headers.get("User-Agent") or "")[:120]
+    device_token = link_store.issue_trust_device(uid, label=user_agent)
+    is_https = (request.headers.get("X-Forwarded-Proto", "").lower() == "https") or request.secure
+    if stored_ip and stored_ip != client_ip:
+        ip_line = f"<code>{html.escape(stored_ip)}</code> (from <code>{html.escape(client_ip)}</code>)"
+    else:
+        ip_line = f"<code>{html.escape(stored_ip or client_ip)}</code>"
+    resp = web.Response(
         content_type="text/html",
-        text=f"<h3>Trusted IP Added</h3><p><code>{html.escape(client_ip)}</code> is now trusted for owner/approved downloads and will not trigger download limit alerts.</p>",
+        text=(
+            "<h3>Trusted Device &amp; IP Added</h3>"
+            f"<p><b>Trusted network/IP:</b> {ip_line}</p>"
+            "<p><b>Browser cookie:</b> Set for 1 year — downloads and streams from this browser "
+            "won't trigger alerts even when you switch Wi-Fi, 5G, or VPN.</p>"
+            "<p style='color:#666;font-size:0.9em'>Note: if the tunnel hostname changes, run <code>/trust</code> once on the new URL to refresh the browser cookie.</p>"
+        ),
     )
+    resp.set_cookie(
+        link_store.TRUST_COOKIE_NAME,
+        device_token,
+        max_age=link_store.TRUST_COOKIE_MAX_AGE,
+        httponly=True,
+        samesite="Lax",
+        secure=is_https,
+        path="/",
+    )
+    return resp
 
 def _guess_mime_type(file_id, file_name: str) -> str:
     mime_type = getattr(file_id, "mime_type", None) or ""
@@ -317,19 +340,21 @@ async def media_streamer(request: web.Request, message_id: int, secure_hash: str
             or request.remote
             or "unknown"
         )
-        new_count = link_store.record_download(message_id, secure_hash, client_ip)
-        if new_count is not None and new_count > 2:
-            logger.warning(
-                f"Download alert: message_id={message_id} file={file_id.file_name} count={new_count} ip={client_ip}"
-            )
-            asyncio.create_task(
-                _send_download_alert(
-                    message_id,
-                    file_id.file_name or f"file_{message_id}",
-                    new_count,
-                    client_ip,
+        trust_cookie = request.cookies.get(link_store.TRUST_COOKIE_NAME, "")
+        if not link_store.is_trusted_device(trust_cookie):
+            new_count = link_store.record_download(message_id, secure_hash, client_ip)
+            if new_count is not None and new_count > 2:
+                logger.warning(
+                    f"Download alert: message_id={message_id} file={file_id.file_name} count={new_count} ip={client_ip}"
                 )
-            )
+                asyncio.create_task(
+                    _send_download_alert(
+                        message_id,
+                        file_id.file_name or f"file_{message_id}",
+                        new_count,
+                        client_ip,
+                    )
+                )
     
     file_size = file_id.file_size
 

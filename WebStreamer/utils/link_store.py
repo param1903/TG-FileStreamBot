@@ -1,3 +1,5 @@
+import hashlib
+import ipaddress
 import os
 import secrets
 import sqlite3
@@ -5,6 +7,9 @@ import time
 from typing import Optional, Tuple
 
 DB_PATH = os.environ.get("LINK_STORE_DB", "link_tokens.db")
+TRUST_COOKIE_NAME = "fs_trust"
+TRUST_COOKIE_MAX_AGE = 365 * 24 * 3600  # 1 year
+IPV6_TRUST_PREFIX = 64
 
 
 def _connect() -> sqlite3.Connection:
@@ -54,22 +59,120 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trusted_devices (
+            token_hash TEXT PRIMARY KEY,
+            added_by INTEGER NOT NULL DEFAULT 0,
+            label TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            last_seen REAL NOT NULL
+        )
+        """
+    )
     return conn
+
+
+def _ipv6_prefix(ip: str, prefix_len: int = IPV6_TRUST_PREFIX) -> Optional[str]:
+    clean = (ip or "").strip()
+    if not clean:
+        return None
+    try:
+        if "/" in clean:
+            net = ipaddress.ip_network(clean, strict=False)
+            if isinstance(net, ipaddress.IPv6Network):
+                return str(net.supernet(new_prefix=prefix_len)) if net.prefixlen > prefix_len else str(net)
+            return None
+        addr = ipaddress.ip_address(clean)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is None:
+            return str(ipaddress.IPv6Network((addr, prefix_len), strict=False))
+    except ValueError:
+        return None
+    return None
+
+
+def _normalize_trust_ip(ip: str) -> str:
+    clean = (ip or "").strip()
+    if not clean:
+        return ""
+    prefix = _ipv6_prefix(clean)
+    return prefix if prefix else clean
+
+
+def _hash_device_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def issue_trust_device(added_by: int = 0, label: str = "") -> str:
+    """Create a new trusted-device cookie token and store only its SHA-256 hash."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_device_token(raw_token)
+    now = time.time()
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO trusted_devices (token_hash, added_by, label, created_at, last_seen)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (token_hash, added_by, (label or "")[:120], now, now),
+        )
+    return raw_token
+
+
+def is_trusted_device(token: str) -> bool:
+    clean = (token or "").strip()
+    if not clean:
+        return False
+    token_hash = _hash_device_token(clean)
+    now = time.time()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM trusted_devices WHERE token_hash = ?",
+            (token_hash,),
+        ).fetchone()
+        if row is not None:
+            conn.execute(
+                "UPDATE trusted_devices SET last_seen = ? WHERE token_hash = ?",
+                (now, token_hash),
+            )
+            return True
+    return False
 
 
 def is_trusted_ip(ip: str) -> bool:
     clean_ip = (ip or "").strip()
     if not clean_ip:
         return False
+    prefix = _ipv6_prefix(clean_ip)
     with _connect() as conn:
         row = conn.execute("SELECT 1 FROM trusted_ips WHERE ip = ?", (clean_ip,)).fetchone()
-    return row is not None
+        if row is not None:
+            return True
+        if prefix:
+            row = conn.execute("SELECT 1 FROM trusted_ips WHERE ip = ?", (prefix,)).fetchone()
+            if row is not None:
+                return True
+            # Backward-compatibility: match previously saved full IPv6 addresses in the same /64.
+            target_net = ipaddress.IPv6Network(prefix, strict=False)
+            for (stored,) in conn.execute("SELECT ip FROM trusted_ips WHERE ip LIKE '%:%'").fetchall():
+                try:
+                    if "/" in stored:
+                        if target_net.subnet_of(ipaddress.IPv6Network(stored, strict=False)):
+                            return True
+                    else:
+                        stored_addr = ipaddress.ip_address(stored)
+                        if isinstance(stored_addr, ipaddress.IPv6Address) and stored_addr.ipv4_mapped is None:
+                            if stored_addr in target_net:
+                                return True
+                except ValueError:
+                    continue
+    return False
 
 
-def trust_ip(ip: str, added_by: int = 0) -> None:
-    clean_ip = (ip or "").strip()
-    if not clean_ip:
-        return
+def trust_ip(ip: str, added_by: int = 0) -> str:
+    stored = _normalize_trust_ip(ip)
+    if not stored:
+        return ""
     with _connect() as conn:
         conn.execute(
             """
@@ -79,8 +182,9 @@ def trust_ip(ip: str, added_by: int = 0) -> None:
                 added_by = excluded.added_by,
                 added_at = excluded.added_at
             """,
-            (clean_ip, added_by, time.time()),
+            (stored, added_by, time.time()),
         )
+    return stored
 
 
 def get_last_ip(message_id: int) -> str:

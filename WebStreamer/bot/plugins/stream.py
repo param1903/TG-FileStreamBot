@@ -397,14 +397,14 @@ async def link_manage_callback(bot: Client, cb: CallbackQuery):
         ip = get_last_ip(msg_id)
         if not ip:
             return await cb.answer("No IP recorded for this link.", show_alert=True)
-        trust_ip(ip, uid)
+        stored = trust_ip(ip, uid)
         decrement_download(msg_id)
         await cb.message.edit_text(
-            f"✅ <b>Trusted IP Added:</b> <code>{ip}</code>\n\n"
-            "<i>Future downloads from this IP won't be counted or trigger alerts.</i>",
+            f"✅ <b>Trusted IP / Subnet Added:</b> <code>{stored}</code>\n\n"
+            "<i>Future downloads from this IP/subnet won't be counted or trigger alerts.</i>",
             parse_mode=ParseMode.HTML,
         )
-        return await cb.answer(f"✅ Trusted {ip}", show_alert=False)
+        return await cb.answer(f"✅ Trusted {stored}", show_alert=False)
 
     if action == "expire":
         hours = int(cb.matches[0].group(3) or "0")
@@ -481,10 +481,14 @@ async def trust_command_handler(bot: Client, m: Message):
     ).hexdigest()[:24]
     trust_url = f"{Var.URL}trust?u={uid}&exp={exp}&sig={sig}"
     await m.reply_text(
-        "🛡 <b>Trust Your Device / IP</b>\n\nTap the button below in your browser so downloads from your current IP are ignored by the download-limit alerts (valid for 10 minutes).",
+        "🛡 <b>Trust Your Device &amp; IP</b>\n\n"
+        "Tap the button below in your browser to:\n"
+        "• Set a <b>1-year browser cookie</b> (works across Wi-Fi, 5G &amp; VPN)\n"
+        "• Trust your current <b>IP</b> (or <b>IPv6 /64 prefix</b>)\n\n"
+        "<i>Link is valid for 10 minutes.</i>",
         quote=True,
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛡 Trust My Current IP", url=trust_url)]]),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛡 Trust My Device & IP", url=trust_url)]]),
     )
 
 
