@@ -24,7 +24,56 @@ import aiohttp
 from WebStreamer.utils.link_store import (
     issue_token, revoke_link, trust_ip, get_last_ip,
     decrement_download, set_expiry, get_token_state, get_stats,
+    add_authorized_user, remove_authorized_user, is_authorized_user_db, list_authorized_users,
 )
+
+
+def _is_owner_user(user) -> bool:
+    return bool(user and user.id in OWNER_IDS)
+
+
+def _is_allowed_user(user) -> bool:
+    if not user:
+        return False
+    if user.id in OWNER_IDS:
+        return True
+    if is_authorized_user_db(user.id):
+        return True
+    uname = str(user.username) if getattr(user, "username", None) else ""
+    return bool(Var.ALLOWED_USERS and (str(user.id) in Var.ALLOWED_USERS or (uname and uname in Var.ALLOWED_USERS)))
+
+
+def _user_label(user) -> str:
+    if not user:
+        return ""
+    name = f"{getattr(user, 'first_name', '') or ''} {getattr(user, 'last_name', '') or ''}".strip()
+    uname = getattr(user, "username", None)
+    if uname:
+        return f"{name} (@{uname})".strip()
+    return name
+
+
+def _is_command_chat_allowed(chat) -> bool:
+    if not chat:
+        return False
+    ctype = getattr(getattr(chat, "type", None), "name", "")
+    return ctype == "PRIVATE" or chat.id in authorized_chats or chat.id == Var.BIN_CHANNEL
+
+
+async def _send_owner_private_or_reply(bot: Client, m: Message, text: str) -> None:
+    """For sensitive owner output: send directly in DM; in groups, DM the owner to avoid leaking IDs/lists."""
+    ctype = getattr(getattr(m.chat, "type", None), "name", "")
+    if ctype == "PRIVATE":
+        await m.reply_text(text, parse_mode=ParseMode.HTML, quote=True)
+        return
+    try:
+        await bot.send_message(m.from_user.id, text, parse_mode=ParseMode.HTML)
+        await m.reply_text("🔒 Sent to your DM.", quote=True)
+    except Exception:
+        await m.reply_text(
+            "⚠️ Start a DM with me first so I can send private details safely.",
+            quote=True,
+        )
 
 
 def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False, stream_label: str = "🎬 Stream", has_expiry: bool = False) -> InlineKeyboardMarkup:
@@ -226,6 +275,7 @@ async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
                 f"{actor.first_name or ''} {actor.last_name or ''}".strip() if actor else "Unknown"
             )
             actor_handle = f" (@{html.escape(actor.username)})" if (actor and actor.username) else ""
+            actor_role = "authorized user" if (actor and _is_allowed_user(actor)) else "stranger"
             safe_title = html.escape(chat.title or "Unnamed Chat")
             safe_type = html.escape(chat.type.name if getattr(chat, "type", None) else "UNKNOWN")
             status_line = "Left chat automatically ✅" if left_ok else "Failed to leave automatically ⚠️"
@@ -233,7 +283,7 @@ async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
                 "🚨 <b>Unauthorized Group/Channel Invite</b>\n\n"
                 f"• <b>Chat:</b> {safe_title} (<code>{chat.id}</code>)\n"
                 f"• <b>Type:</b> {safe_type}\n"
-                f"• <b>Added by:</b> {actor_name}{actor_handle} (<code>{added_by}</code>)\n"
+                f"• <b>Added by:</b> {actor_name}{actor_handle} (<code>{added_by}</code> — <i>{actor_role}</i>)\n"
                 f"• <b>Action:</b> {status_line}"
             )
             for oid in OWNER_IDS:
@@ -244,39 +294,160 @@ async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
 
 
 # ========================================================
-# 2. OWNER MANUAL /auth COMMAND
+# 2. OWNER /auth & /unauth (MLTB-STYLE: USERS & CHATS)
 # ========================================================
-@StreamBot.on_message(filters.command(["auth", "authorize"]) & (filters.channel | filters.group))
+@StreamBot.on_message(filters.command(["auth", "authorize"]))
 async def manual_auth_handler(bot: Client, m: Message):
-    user_id = m.from_user.id if m.from_user else 0
-    if user_id not in OWNER_IDS:
+    if not _is_owner_user(m.from_user):
+        return
+    owner_id = m.from_user.id
+    parts = (m.text or "").split()
+    ctype = getattr(getattr(m.chat, "type", None), "name", "")
+
+    # Reply to a message -> authorize that user
+    if len(parts) == 1 and m.reply_to_message and m.reply_to_message.from_user:
+        target = m.reply_to_message.from_user
+        if target.is_bot:
+            return await m.reply_text("⚠️ Cannot authorize a bot account.", quote=True)
+        if target.id in OWNER_IDS:
+            return await m.reply_text(f"ℹ️ <code>{target.id}</code> is already an Owner.", parse_mode=ParseMode.HTML, quote=True)
+        label = _user_label(target)
+        add_authorized_user(target.id, added_by=owner_id, label=label)
+        safe_label = html.escape(label or str(target.id))
+        return await m.reply_text(
+            f"✅ <b>User Authorized:</b> {safe_label} (<code>{target.id}</code>)\n"
+            "<i>They can now generate links in DM and use /trust.</i>",
+            parse_mode=ParseMode.HTML,
+            quote=True,
+        )
+
+    # Explicit numeric ID arg -> negative = chat ID, positive = user ID
+    if len(parts) >= 2:
+        raw_id = parts[1].strip()
+        try:
+            target_id = int(raw_id)
+        except ValueError:
+            return await m.reply_text(
+                "Usage:\n"
+                "• <code>/auth</code> in a group — authorize that group\n"
+                "• Reply <code>/auth</code> — authorize that user\n"
+                "• <code>/auth &lt;user_id&gt;</code> — authorize a user\n"
+                "• <code>/auth &lt;-100...chat_id&gt;</code> — authorize a chat",
+                parse_mode=ParseMode.HTML,
+                quote=True,
+            )
+        if target_id < 0:
+            save_authorized_chat(target_id)
+            return await m.reply_text(
+                f"✅ <b>Chat Authorized:</b> <code>{target_id}</code>",
+                parse_mode=ParseMode.HTML,
+                quote=True,
+            )
+        if target_id in OWNER_IDS:
+            return await m.reply_text(f"ℹ️ <code>{target_id}</code> is already an Owner.", parse_mode=ParseMode.HTML, quote=True)
+        label = ""
+        try:
+            u = await bot.get_users(target_id)
+            label = _user_label(u)
+        except Exception:
+            pass
+        add_authorized_user(target_id, added_by=owner_id, label=label)
+        safe_label = html.escape(label or str(target_id))
+        return await m.reply_text(
+            f"✅ <b>User Authorized:</b> {safe_label} (<code>{target_id}</code>)",
+            parse_mode=ParseMode.HTML,
+            quote=True,
+        )
+
+    # No args inside a group/channel -> authorize current chat
+    if ctype in ("GROUP", "SUPERGROUP", "CHANNEL"):
+        save_authorized_chat(m.chat.id)
+        await m.reply_text(
+            f"✅ <b>Chat Authorized!</b>\n<code>{html.escape(m.chat.title or str(m.chat.id))}</code> (<code>{m.chat.id}</code>) is now authorized to generate file links.",
+            parse_mode=ParseMode.HTML,
+            quote=True,
+        )
+        logger.info(f"Owner {owner_id} manually authorized chat: {m.chat.title} ({m.chat.id})")
         return
 
-    save_authorized_chat(m.chat.id)
-    await m.reply_text(
-        f"✅ <b>Chat Authorized!</b>\n<code>{m.chat.title}</code> (<code>{m.chat.id}</code>) is now authorized to generate file links.",
+    return await m.reply_text(
+        "Usage:\n"
+        "• <code>/auth</code> in a group — authorize that group\n"
+        "• Reply <code>/auth</code> — authorize that user\n"
+        "• <code>/auth &lt;user_id&gt;</code> — authorize a user\n"
+        "• <code>/auth &lt;-100...chat_id&gt;</code> — authorize a chat",
         parse_mode=ParseMode.HTML,
-        quote=True
+        quote=True,
     )
-    logger.info(f"Owner {user_id} manually authorized chat: {m.chat.title} ({m.chat.id})")
 
 
-@StreamBot.on_message(filters.command(["unauth", "deauthorize"]) & (filters.channel | filters.group))
+@StreamBot.on_message(filters.command(["unauth", "deauthorize", "unauthorize"]))
 async def manual_unauth_handler(bot: Client, m: Message):
-    user_id = m.from_user.id if m.from_user else 0
-    if user_id not in OWNER_IDS:
+    if not _is_owner_user(m.from_user):
+        return
+    parts = (m.text or "").split()
+    ctype = getattr(getattr(m.chat, "type", None), "name", "")
+
+    # Reply to a message -> unauthorize that user
+    if len(parts) == 1 and m.reply_to_message and m.reply_to_message.from_user:
+        target = m.reply_to_message.from_user
+        if target.id in OWNER_IDS:
+            return await m.reply_text("⛔ Cannot remove an Owner (defined in .env OWNER_IDS).", quote=True)
+        removed = remove_authorized_user(target.id)
+        msg = (
+            f"🚫 <b>User Unauthorized:</b> <code>{target.id}</code>"
+            if removed
+            else f"ℹ️ <code>{target.id}</code> was not in dynamic authorized users (check .env ALLOWED_USERS if static)."
+        )
+        return await m.reply_text(msg, parse_mode=ParseMode.HTML, quote=True)
+
+    # Explicit numeric ID arg -> negative = chat ID, positive = user ID
+    if len(parts) >= 2:
+        raw_id = parts[1].strip()
+        try:
+            target_id = int(raw_id)
+        except ValueError:
+            return await m.reply_text(
+                "Usage: <code>/unauth &lt;user_id|-100chat_id&gt;</code> or reply to a user.",
+                parse_mode=ParseMode.HTML,
+                quote=True,
+            )
+        if target_id < 0:
+            remove_authorized_chat(target_id)
+            return await m.reply_text(
+                f"❌ <b>Chat Deauthorized:</b> <code>{target_id}</code>",
+                parse_mode=ParseMode.HTML,
+                quote=True,
+            )
+        if target_id in OWNER_IDS:
+            return await m.reply_text("⛔ Cannot remove an Owner (defined in .env OWNER_IDS).", quote=True)
+        removed = remove_authorized_user(target_id)
+        msg = (
+            f"🚫 <b>User Unauthorized:</b> <code>{target_id}</code>"
+            if removed
+            else f"ℹ️ <code>{target_id}</code> was not in dynamic authorized users (check .env ALLOWED_USERS if static)."
+        )
+        return await m.reply_text(msg, parse_mode=ParseMode.HTML, quote=True)
+
+    # No args inside a group/channel -> deauthorize & leave current chat
+    if ctype in ("GROUP", "SUPERGROUP", "CHANNEL"):
+        remove_authorized_chat(m.chat.id)
+        await m.reply_text(
+            "❌ <b>Chat Deauthorized!</b>\nLeaving chat...",
+            parse_mode=ParseMode.HTML,
+            quote=True,
+        )
+        try:
+            await bot.leave_chat(m.chat.id)
+        except Exception:
+            pass
         return
 
-    remove_authorized_chat(m.chat.id)
-    await m.reply_text(
-        f"❌ <b>Chat Deauthorized!</b>\nLeaving chat...",
+    return await m.reply_text(
+        "Usage: <code>/unauth &lt;user_id|-100chat_id&gt;</code> (or run <code>/unauth</code> inside a group to leave it).",
         parse_mode=ParseMode.HTML,
-        quote=True
+        quote=True,
     )
-    try:
-        await bot.leave_chat(m.chat.id)
-    except Exception:
-        pass
 
 
 # ========================================================
@@ -371,9 +542,7 @@ async def channel_or_group_receive_handler(bot: Client, m: Message):
 )
 async def private_receive_handler(bot: Client, m: Message):
     user_id = m.from_user.id if m.from_user else 0
-    username = str(m.from_user.username) if (m.from_user and m.from_user.username) else ""
-
-    is_allowed = (user_id in OWNER_IDS) or (Var.ALLOWED_USERS and (str(user_id) in Var.ALLOWED_USERS or username in Var.ALLOWED_USERS))
+    is_allowed = _is_allowed_user(m.from_user)
 
     if not is_allowed:
         logger.warning(f"Unauthorized DM from {m.from_user.first_name if m.from_user else 'unknown'} (ID: {user_id}). Blocked.")
@@ -408,13 +577,9 @@ async def private_receive_handler(bot: Client, m: Message):
 # ========================================================
 @StreamBot.on_callback_query(filters.regex(r"^(revoke|regen|trustip|expire):(\d+)(?::(\d+))?$"))
 async def link_manage_callback(bot: Client, cb: CallbackQuery):
-    uid = cb.from_user.id if cb.from_user else 0
-    uname = str(cb.from_user.username) if (cb.from_user and cb.from_user.username) else ""
-    is_allowed = (uid in OWNER_IDS) or (
-        Var.ALLOWED_USERS and (str(uid) in Var.ALLOWED_USERS or uname in Var.ALLOWED_USERS)
-    )
-    if not is_allowed:
+    if not _is_owner_user(cb.from_user):
         return await cb.answer("⛔ Only the bot owner can manage links.", show_alert=True)
+    uid = cb.from_user.id
 
     action = cb.matches[0].group(1)
     msg_id = int(cb.matches[0].group(2))
@@ -491,15 +656,21 @@ async def link_manage_callback(bot: Client, cb: CallbackQuery):
     return await cb.answer("🔄 New link generated!", show_alert=False)
 
 
-@StreamBot.on_message(filters.command("trust") & filters.private)
+@StreamBot.on_message(filters.command("trust"))
 async def trust_command_handler(bot: Client, m: Message):
-    uid = m.from_user.id if m.from_user else 0
-    uname = str(m.from_user.username) if (m.from_user and m.from_user.username) else ""
-    is_allowed = (uid in OWNER_IDS) or (
-        Var.ALLOWED_USERS and (str(uid) in Var.ALLOWED_USERS or uname in Var.ALLOWED_USERS)
-    )
-    if not is_allowed:
-        return await m.reply_text("⛔ Access denied.", quote=True)
+    if not _is_command_chat_allowed(m.chat):
+        return
+    if not _is_allowed_user(m.from_user):
+        if getattr(getattr(m.chat, "type", None), "name", "") == "PRIVATE":
+            return await m.reply_text("⛔ Access denied.", quote=True)
+        return
+    if getattr(getattr(m.chat, "type", None), "name", "") != "PRIVATE":
+        return await m.reply_text(
+            "🛡 For security, please send <code>/trust</code> in a <b>private DM</b> with me so your personal trust link isn't posted in a group.",
+            parse_mode=ParseMode.HTML,
+            quote=True,
+        )
+    uid = m.from_user.id
     exp = int(time.time()) + 600
     sig = hmac.new(
         Var.BOT_TOKEN.encode("utf-8"),
@@ -519,9 +690,9 @@ async def trust_command_handler(bot: Client, m: Message):
     )
 
 
-@StreamBot.on_message(filters.command("stats") & filters.private)
+@StreamBot.on_message(filters.command("stats"))
 async def stats_command(bot: Client, m: Message):
-    if not m.from_user or m.from_user.id not in OWNER_IDS:
+    if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
         return
     s = get_stats(limit=5)
     lines = [
@@ -538,37 +709,67 @@ async def stats_command(bot: Client, m: Message):
             safe = (fname or f"msg_{mid}").replace("<", "&lt;").replace(">", "&gt;")
             flag = " [revoked]" if rev else (" [expired]" if (exp and time.time() > exp) else "")
             lines.append(f"• <code>{mid}</code> {safe[:42]} — <b>{cnt}</b>{flag}")
-    await m.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _send_owner_private_or_reply(bot, m, "\n".join(lines))
 
 
-@StreamBot.on_message(filters.command("expire") & filters.private)
+@StreamBot.on_message(filters.command("expire"))
 async def expire_command(bot: Client, m: Message):
-    if not m.from_user or m.from_user.id not in OWNER_IDS:
+    if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
         return
     parts = (m.text or "").split()
     if len(parts) != 3 or not parts[1].isdigit():
-        return await m.reply_text("Usage: <code>/expire &lt;message_id&gt; &lt;hours|off&gt;</code>", parse_mode=ParseMode.HTML)
+        return await m.reply_text("Usage: <code>/expire &lt;message_id&gt; &lt;hours|off&gt;</code>", parse_mode=ParseMode.HTML, quote=True)
     mid = int(parts[1])
     val = parts[2].lower()
     if val in ("off", "0", "never"):
         set_expiry(mid, None)
-        return await m.reply_text(f"♾ Removed expiry for link <code>{mid}</code>.", parse_mode=ParseMode.HTML)
+        return await m.reply_text(f"♾ Removed expiry for link <code>{mid}</code>.", parse_mode=ParseMode.HTML, quote=True)
     try:
         hours = float(val)
         if hours <= 0:
             raise ValueError
     except ValueError:
-        return await m.reply_text("Hours must be a positive number or <code>off</code>.", parse_mode=ParseMode.HTML)
+        return await m.reply_text("Hours must be a positive number or <code>off</code>.", parse_mode=ParseMode.HTML, quote=True)
     set_expiry(mid, time.time() + hours * 3600)
-    return await m.reply_text(f"⏳ Link <code>{mid}</code> will expire in <b>{hours:g}h</b>.", parse_mode=ParseMode.HTML)
+    return await m.reply_text(f"⏳ Link <code>{mid}</code> will expire in <b>{hours:g}h</b>.", parse_mode=ParseMode.HTML, quote=True)
 
 
-@StreamBot.on_message(filters.command("chats") & filters.private)
+@StreamBot.on_message(filters.command(["users", "authlist"]))
+async def users_command(bot: Client, m: Message):
+    if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
+        return
+    lines = ["👥 <b>Access List</b>", ""]
+    lines.append("<b>Owners</b> (<code>.env OWNER_IDS</code>):")
+    for oid in sorted(OWNER_IDS):
+        lines.append(f"• <code>{oid}</code>")
+    lines.append("")
+    lines.append("<b>Static Allowed Users</b> (<code>.env ALLOWED_USERS</code>):")
+    if Var.ALLOWED_USERS:
+        for entry in Var.ALLOWED_USERS:
+            lines.append(f"• <code>{html.escape(entry)}</code>")
+    else:
+        lines.append("• <i>none</i>")
+    dyn = list_authorized_users()
+    lines.append("")
+    lines.append("<b>Dynamic Authorized Users</b> (DB via <code>/auth</code>):")
+    if dyn:
+        for uid, _added_by, label, _ts in dyn:
+            safe_lbl = html.escape(label) if label else ""
+            suffix = f" — {safe_lbl}" if safe_lbl else ""
+            lines.append(f"• <code>{uid}</code>{suffix}")
+    else:
+        lines.append("• <i>none</i>")
+    lines.append("")
+    lines.append(f"<b>Authorized Chats:</b> {len(authorized_chats)} (use <code>/chats</code> for details)")
+    await _send_owner_private_or_reply(bot, m, "\n".join(lines))
+
+
+@StreamBot.on_message(filters.command("chats"))
 async def chats_command(bot: Client, m: Message):
-    if not m.from_user or m.from_user.id not in OWNER_IDS:
+    if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
         return
     if not authorized_chats:
-        return await m.reply_text("No authorized chats configured.")
+        return await m.reply_text("No authorized chats configured.", quote=True)
     lines = ["📋 <b>Authorized Chats</b>", ""]
     for cid in sorted(authorized_chats):
         tag = " <i>(BIN_CHANNEL)</i>" if cid == Var.BIN_CHANNEL else ""
@@ -579,19 +780,49 @@ async def chats_command(bot: Client, m: Message):
             lines.append(f"• {title} [{ctype}] — <code>{cid}</code>{tag}")
         except Exception:
             lines.append(f"• <code>{cid}</code>{tag} <i>(unreachable)</i>")
-    await m.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+    await _send_owner_private_or_reply(bot, m, "\n".join(lines))
 
 
-@StreamBot.on_message(filters.command("revoke") & filters.private)
+@StreamBot.on_message(filters.command("revoke"))
 async def revoke_command(bot: Client, m: Message):
-    if not m.from_user or m.from_user.id not in OWNER_IDS:
+    if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
         return
     parts = (m.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
-        return await m.reply_text("Usage: <code>/revoke &lt;message_id&gt;</code>", parse_mode=ParseMode.HTML)
+        return await m.reply_text("Usage: <code>/revoke &lt;message_id&gt;</code>", parse_mode=ParseMode.HTML, quote=True)
     mid = int(parts[1])
     revoke_link(mid)
     await m.reply_text(
         f"🚫 Link <code>{mid}</code> revoked.\n<i>Media stays in storage. Use the message button or regenerate if needed.</i>",
         parse_mode=ParseMode.HTML,
+        quote=True,
     )
+
+
+@StreamBot.on_message(filters.command("help"))
+async def help_command(bot: Client, m: Message):
+    if not _is_command_chat_allowed(m.chat):
+        return
+    is_owner = _is_owner_user(m.from_user)
+    is_allowed = _is_allowed_user(m.from_user)
+    lines = ["🤖 <b>FileStream Bot Commands</b>", ""]
+    lines.append("<b>Everyone (in authorized groups):</b>")
+    lines.append("• Post any file/media → get Stream &amp; Download links")
+    lines.append("• <code>/help</code> — show this menu")
+    if is_allowed:
+        lines.append("")
+        lines.append("<b>Authorized Users:</b>")
+        lines.append("• Send any file in DM → get private Stream &amp; Download links")
+        lines.append("• <code>/trust</code> — trust your browser cookie &amp; IPv6 /64 (DM)")
+    if is_owner:
+        lines.append("")
+        lines.append("<b>Owner Commands (DM &amp; authorized groups):</b>")
+        lines.append("• <code>/auth</code> — authorize current group, replied user, <code>&lt;user_id&gt;</code>, or <code>&lt;chat_id&gt;</code>")
+        lines.append("• <code>/unauth</code> — deauthorize current group, replied user, <code>&lt;user_id&gt;</code>, or <code>&lt;chat_id&gt;</code>")
+        lines.append("• <code>/users</code> (<code>/authlist</code>) — list owners, users &amp; chat count")
+        lines.append("• <code>/chats</code> — list authorized groups &amp; channels")
+        lines.append("• <code>/stats</code> — link &amp; download stats")
+        lines.append("• <code>/revoke &lt;msg_id&gt;</code> — revoke a link")
+        lines.append("• <code>/expire &lt;msg_id&gt; &lt;hours|off&gt;</code> — set/remove expiry")
+        lines.append("• <code>/vps</code> / <code>/bots</code> — VPS health &amp; service controls")
+    await m.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, quote=True)

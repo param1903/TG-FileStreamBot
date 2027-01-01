@@ -70,7 +70,56 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS authorized_users (
+            user_id INTEGER PRIMARY KEY,
+            added_by INTEGER NOT NULL DEFAULT 0,
+            label TEXT NOT NULL DEFAULT '',
+            added_at REAL NOT NULL
+        )
+        """
+    )
     return conn
+
+
+def add_authorized_user(user_id: int, added_by: int = 0, label: str = "") -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO authorized_users (user_id, added_by, label, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                added_by = excluded.added_by,
+                label = CASE WHEN excluded.label != '' THEN excluded.label ELSE authorized_users.label END,
+                added_at = excluded.added_at
+            """,
+            (int(user_id), int(added_by), (label or "")[:120], time.time()),
+        )
+
+
+def remove_authorized_user(user_id: int) -> bool:
+    with _connect() as conn:
+        cur = conn.execute("DELETE FROM authorized_users WHERE user_id = ?", (int(user_id),))
+    return cur.rowcount > 0
+
+
+def is_authorized_user_db(user_id: int) -> bool:
+    if not user_id:
+        return False
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM authorized_users WHERE user_id = ?",
+            (int(user_id),),
+        ).fetchone()
+    return row is not None
+
+
+def list_authorized_users() -> list:
+    with _connect() as conn:
+        return conn.execute(
+            "SELECT user_id, added_by, label, added_at FROM authorized_users ORDER BY added_at ASC"
+        ).fetchall()
 
 
 def _ipv6_prefix(ip: str, prefix_len: int = IPV6_TRUST_PREFIX) -> Optional[str]:
