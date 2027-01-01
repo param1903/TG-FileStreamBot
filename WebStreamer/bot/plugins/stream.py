@@ -389,8 +389,8 @@ async def link_manage_callback(bot: Client, cb: CallbackQuery):
     if not is_allowed:
         return await cb.answer("⛔ Only the bot owner can manage links.", show_alert=True)
 
-    action, msg_id_str = cb.data.split(":", 1)
-    msg_id = int(msg_id_str)
+    action = cb.matches[0].group(1)
+    msg_id = int(cb.matches[0].group(2))
     is_channel = cb.message.chat.type.name == "CHANNEL"
 
     if action == "trustip":
