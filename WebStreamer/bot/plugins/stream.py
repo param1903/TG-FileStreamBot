@@ -2,6 +2,7 @@
 # Enhanced: Works in authorized Channels and Groups owned/administered by configured owners
 
 import os
+import html
 import logging
 import time
 import hmac
@@ -183,6 +184,9 @@ async def is_owner_chat(bot: Client, chat_id: int) -> bool:
 @StreamBot.on_chat_member_updated()
 async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
     if update.new_chat_member and update.new_chat_member.user.is_self:
+        status_name = getattr(getattr(update.new_chat_member, "status", None), "name", "")
+        if status_name in ("LEFT", "BANNED"):
+            return
         chat = update.chat
         added_by = update.from_user.id if update.from_user else 0
         logger.info(f"Bot membership updated in {chat.type}: {chat.title} ({chat.id}) by user {added_by}")
@@ -205,6 +209,7 @@ async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
                 pass
         else:
             logger.warning(f"⛔ Bot was added by unauthorized user {added_by} to {chat.title} ({chat.id}). Leaving...")
+            left_ok = False
             try:
                 await bot.send_message(
                     chat.id,
@@ -212,8 +217,30 @@ async def chat_member_updated_handler(bot: Client, update: ChatMemberUpdated):
                     parse_mode=ParseMode.HTML
                 )
                 await bot.leave_chat(chat.id)
+                left_ok = True
             except Exception as e:
                 logger.error(f"Error leaving unauthorized chat {chat.id}: {e}")
+            # Notify owners in DM
+            actor = update.from_user
+            actor_name = html.escape(
+                f"{actor.first_name or ''} {actor.last_name or ''}".strip() if actor else "Unknown"
+            )
+            actor_handle = f" (@{html.escape(actor.username)})" if (actor and actor.username) else ""
+            safe_title = html.escape(chat.title or "Unnamed Chat")
+            safe_type = html.escape(chat.type.name if getattr(chat, "type", None) else "UNKNOWN")
+            status_line = "Left chat automatically ✅" if left_ok else "Failed to leave automatically ⚠️"
+            alert_text = (
+                "🚨 <b>Unauthorized Group/Channel Invite</b>\n\n"
+                f"• <b>Chat:</b> {safe_title} (<code>{chat.id}</code>)\n"
+                f"• <b>Type:</b> {safe_type}\n"
+                f"• <b>Added by:</b> {actor_name}{actor_handle} (<code>{added_by}</code>)\n"
+                f"• <b>Action:</b> {status_line}"
+            )
+            for oid in OWNER_IDS:
+                try:
+                    await bot.send_message(oid, alert_text, parse_mode=ParseMode.HTML)
+                except Exception as notify_err:
+                    logger.warning(f"Could not send unauthorized-invite alert to owner {oid}: {notify_err}")
 
 
 # ========================================================
@@ -534,3 +561,37 @@ async def expire_command(bot: Client, m: Message):
         return await m.reply_text("Hours must be a positive number or <code>off</code>.", parse_mode=ParseMode.HTML)
     set_expiry(mid, time.time() + hours * 3600)
     return await m.reply_text(f"⏳ Link <code>{mid}</code> will expire in <b>{hours:g}h</b>.", parse_mode=ParseMode.HTML)
+
+
+@StreamBot.on_message(filters.command("chats") & filters.private)
+async def chats_command(bot: Client, m: Message):
+    if not m.from_user or m.from_user.id not in OWNER_IDS:
+        return
+    if not authorized_chats:
+        return await m.reply_text("No authorized chats configured.")
+    lines = ["📋 <b>Authorized Chats</b>", ""]
+    for cid in sorted(authorized_chats):
+        tag = " <i>(BIN_CHANNEL)</i>" if cid == Var.BIN_CHANNEL else ""
+        try:
+            chat = await bot.get_chat(cid)
+            title = html.escape(chat.title or chat.first_name or "Unnamed")
+            ctype = html.escape(chat.type.name if getattr(chat, "type", None) else "")
+            lines.append(f"• {title} [{ctype}] — <code>{cid}</code>{tag}")
+        except Exception:
+            lines.append(f"• <code>{cid}</code>{tag} <i>(unreachable)</i>")
+    await m.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@StreamBot.on_message(filters.command("revoke") & filters.private)
+async def revoke_command(bot: Client, m: Message):
+    if not m.from_user or m.from_user.id not in OWNER_IDS:
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        return await m.reply_text("Usage: <code>/revoke &lt;message_id&gt;</code>", parse_mode=ParseMode.HTML)
+    mid = int(parts[1])
+    revoke_link(mid)
+    await m.reply_text(
+        f"🚫 Link <code>{mid}</code> revoked.\n<i>Media stays in storage. Use the message button or regenerate if needed.</i>",
+        parse_mode=ParseMode.HTML,
+    )
