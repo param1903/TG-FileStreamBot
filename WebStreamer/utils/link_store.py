@@ -4,11 +4,13 @@ import sqlite3
 import time
 from typing import Optional, Tuple
 
-DB_PATH = os.environ.get("LINK_STORE_DB", "/home/ubuntu/filestream/link_tokens.db")
+DB_PATH = os.environ.get("LINK_STORE_DB", "link_tokens.db")
 
 
 def _connect() -> sqlite3.Connection:
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    db_dir = os.path.dirname(DB_PATH)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(

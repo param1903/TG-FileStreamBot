@@ -41,7 +41,7 @@ def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False
     )
 
 OWNER_IDS = Var.OWNER_IDS
-AUTH_CHATS_FILE = "/home/ubuntu/filestream/authorized_chats.txt"
+AUTH_CHATS_FILE = os.environ.get("AUTH_CHATS_FILE", "authorized_chats.txt")
 
 # In-memory set of verified chat IDs
 authorized_chats = set()
