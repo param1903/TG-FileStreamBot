@@ -30,6 +30,10 @@ def _connect() -> sqlite3.Connection:
         conn.execute("ALTER TABLE link_tokens ADD COLUMN download_count INTEGER NOT NULL DEFAULT 0")
     if "last_ip" not in cols:
         conn.execute("ALTER TABLE link_tokens ADD COLUMN last_ip TEXT NOT NULL DEFAULT ''")
+    if "file_name" not in cols:
+        conn.execute("ALTER TABLE link_tokens ADD COLUMN file_name TEXT NOT NULL DEFAULT ''")
+    if "expires_at" not in cols:
+        conn.execute("ALTER TABLE link_tokens ADD COLUMN expires_at REAL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS download_sessions (
@@ -107,25 +111,74 @@ def get_token_state(message_id: int) -> Optional[Tuple[str, bool]]:
     return row[0], bool(row[1])
 
 
-def issue_token(message_id: int, length: int = 6) -> str:
+def issue_token(message_id: int, length: int = 6, file_name: str = "", expires_at: Optional[float] = None) -> str:
     token = secrets.token_hex((length + 1) // 2)[:length]
     now = time.time()
     with _connect() as conn:
         conn.execute(
             """
-            INSERT INTO link_tokens (message_id, token, revoked, download_count, last_ip, updated_at)
-            VALUES (?, ?, 0, 0, '', ?)
+            INSERT INTO link_tokens (message_id, token, revoked, download_count, last_ip, file_name, expires_at, updated_at)
+            VALUES (?, ?, 0, 0, '', ?, ?, ?)
             ON CONFLICT(message_id) DO UPDATE SET
                 token = excluded.token,
                 revoked = 0,
                 download_count = 0,
                 last_ip = '',
+                file_name = CASE WHEN excluded.file_name != '' THEN excluded.file_name ELSE link_tokens.file_name END,
+                expires_at = excluded.expires_at,
                 updated_at = excluded.updated_at
             """,
-            (message_id, token, now),
+            (message_id, token, file_name or "", expires_at, now),
         )
         conn.execute("DELETE FROM download_sessions WHERE message_id = ?", (message_id,))
     return token
+
+
+def set_expiry(message_id: int, expires_at: Optional[float]) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE link_tokens SET expires_at = ?, updated_at = ? WHERE message_id = ?",
+            (expires_at, time.time(), message_id),
+        )
+
+
+def get_expiry(message_id: int) -> Optional[float]:
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT expires_at FROM link_tokens WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    return row[0] if row and row[0] is not None else None
+
+
+def get_stats(limit: int = 5) -> dict:
+    now = time.time()
+    with _connect() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM link_tokens").fetchone()[0]
+        revoked = conn.execute("SELECT COUNT(*) FROM link_tokens WHERE revoked = 1").fetchone()[0]
+        expired = conn.execute(
+            "SELECT COUNT(*) FROM link_tokens WHERE revoked = 0 AND expires_at IS NOT NULL AND expires_at < ?",
+            (now,),
+        ).fetchone()[0]
+        active = total - revoked - expired
+        total_downloads = conn.execute("SELECT COALESCE(SUM(download_count), 0) FROM link_tokens").fetchone()[0]
+        top_files = conn.execute(
+            """
+            SELECT message_id, file_name, download_count, revoked, expires_at
+            FROM link_tokens
+            ORDER BY download_count DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return {
+        "total": total,
+        "active": active,
+        "revoked": revoked,
+        "expired": expired,
+        "total_downloads": total_downloads,
+        "top_files": top_files,
+    }
 
 
 def revoke_link(message_id: int, fallback_token: str = "") -> None:
@@ -146,10 +199,16 @@ def revoke_link(message_id: int, fallback_token: str = "") -> None:
 def validate_hash(message_id: int, secure_hash: Optional[str], default_hash: str) -> bool:
     if not secure_hash:
         return False
-    state = get_token_state(message_id)
-    if state is not None:
-        token, revoked = state
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT token, revoked, expires_at FROM link_tokens WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+    if row is not None:
+        token, revoked, expires_at = row
         if revoked or not token:
+            return False
+        if expires_at is not None and time.time() > expires_at:
             return False
         return secrets.compare_digest(token, secure_hash)
     return secrets.compare_digest(default_hash, secure_hash)

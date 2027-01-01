@@ -121,6 +121,26 @@ async def watch_handler(request: web.Request):
         safe_title = html.escape(file_name)
         safe_mime = html.escape(mime_type, quote=True)
 
+        badges = []
+        fsize = getattr(file_id, "file_size", 0) or 0
+        if fsize > 0:
+            for unit in ("B", "KB", "MB", "GB", "TB"):
+                if fsize < 1024.0 or unit == "TB":
+                    badges.append(f"{fsize:.2f} {unit}" if unit != "B" else f"{int(fsize)} B")
+                    break
+                fsize /= 1024.0
+        dur = getattr(file_id, "duration", 0) or 0
+        if dur > 0:
+            h, rem = divmod(int(dur), 3600)
+            m, s = divmod(rem, 60)
+            badges.append(f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s")
+        badges.append(safe_mime)
+        badge_html = " &middot; ".join(f"<span>{b}</span>" for b in badges)
+        codec_hint = ""
+        if mime_type in ("video/x-matroska", "video/x-msvideo", "video/avi"):
+            codec_hint = '<p class="hint">Tip: Browsers may not decode MKV/AVI natively. Use <b>Open in IINA</b> or <b>Open in VLC</b> for smooth playback.</p>'
+
+
         if mime_type.startswith("video/"):
             player = (
                 f'<video controls autoplay playsinline preload="metadata" '
@@ -150,7 +170,9 @@ async def watch_handler(request: web.Request):
             "font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;"
             "display:flex;flex-direction:column;align-items:center;min-height:100vh;box-sizing:border-box;}"
             ".wrap{width:100%;max-width:960px;}"
-            "h1{font-size:16px;font-weight:600;margin:0 0 14px;word-break:break-word;}"
+            "h1{font-size:16px;font-weight:600;margin:0 0 6px;word-break:break-word;}"
+            ".meta{font-size:13px;color:#94a3b8;margin:0 0 14px;}"
+            ".hint{font-size:13px;color:#fbbf24;margin:10px 0 0;}"
             ".actions{margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;}"
             "a.btn{display:inline-block;padding:10px 16px;border-radius:8px;text-decoration:none;"
             "font-size:14px;font-weight:600;background:#2563eb;color:#fff;}"
@@ -158,10 +180,14 @@ async def watch_handler(request: web.Request):
             "</style></head>"
             "<body><div class=\"wrap\">"
             f"<h1>{safe_title}</h1>"
+            f"<div class=\"meta\">{badge_html}</div>"
             f"{player}"
+            f"{codec_hint}"
             "<div class=\"actions\">"
             f"<a class=\"btn\" href=\"{dl_url}\">Download</a>"
             f"<button class=\"btn sec\" id=\"copyBtn\" type=\"button\" data-path=\"{stream_url}\">Copy Stream URL</button>"
+            f"<a class=\"btn sec\" id=\"iinaBtn\" href=\"#\" data-path=\"{stream_url}\">Open in IINA</a>"
+            f"<a class=\"btn sec\" id=\"vlcBtn\" href=\"#\" data-path=\"{stream_url}\">Open in VLC</a>"
             f"<a class=\"btn sec\" href=\"{stream_url}\">Direct Stream URL</a>"
             "</div>"
             "<script>"
@@ -174,7 +200,12 @@ async def watch_handler(request: web.Request):
             "}else{fb(u,ok);}"
             "function fb(v,cb){var ta=document.createElement('textarea');ta.value=v;ta.style.position='fixed';ta.style.opacity='0';"
             "document.body.appendChild(ta);ta.select();try{document.execCommand('copy');cb();}finally{ta.remove();}}"
-            "});})();"
+            "});"
+            "var iina=document.getElementById('iinaBtn');"
+            "if(iina){iina.href='iina://weblink?url='+encodeURIComponent(window.location.origin+iina.getAttribute('data-path'));}"
+            "var vlc=document.getElementById('vlcBtn');"
+            "if(vlc){vlc.href='vlc://'+window.location.origin+vlc.getAttribute('data-path');}"
+            "})();"
             "</script>"
             "</div></body></html>"
         )

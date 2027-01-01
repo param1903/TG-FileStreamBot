@@ -19,10 +19,14 @@ from pyrogram.enums import ParseMode
 from WebStreamer.vars import Var
 from WebStreamer.bot import StreamBot, logger
 from WebStreamer.utils import get_name
-from WebStreamer.utils.link_store import issue_token, revoke_link, trust_ip, get_last_ip, decrement_download
+import aiohttp
+from WebStreamer.utils.link_store import (
+    issue_token, revoke_link, trust_ip, get_last_ip,
+    decrement_download, set_expiry, get_token_state, get_stats,
+)
 
 
-def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False, stream_label: str = "🎬 Stream") -> InlineKeyboardMarkup:
+def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False, stream_label: str = "🎬 Stream", has_expiry: bool = False) -> InlineKeyboardMarkup:
     if revoked:
         return InlineKeyboardMarkup(
             [[InlineKeyboardButton("🔄 Regenerate Link", callback_data=f"regen:{msg_id}")]]
@@ -31,6 +35,11 @@ def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False
     if "/watch/" not in stream_link and Var.URL and stream_link.startswith(Var.URL):
         watch_link = f"{Var.URL}watch/{stream_link[len(Var.URL):]}"
     download_link = f"{stream_link}{'&' if '?' in stream_link else '?'}dl=1"
+    exp_btn = (
+        InlineKeyboardButton("♾ Remove Expiry", callback_data=f"expire:{msg_id}:0")
+        if has_expiry
+        else InlineKeyboardButton("⏳ Expire 24h", callback_data=f"expire:{msg_id}:24")
+    )
     return InlineKeyboardMarkup(
         [
             [
@@ -41,8 +50,51 @@ def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False
                 InlineKeyboardButton("🚫 Revoke Link", callback_data=f"revoke:{msg_id}"),
                 InlineKeyboardButton("🔄 Regenerate", callback_data=f"regen:{msg_id}"),
             ],
+            [exp_btn],
         ]
     )
+
+
+async def _apply_copy_text_button(chat_id: int, message_id: int, msg_id: int, stream_link: str, stream_label: str = "🎬 Stream", has_expiry: bool = False):
+    """Updates reply markup via Bot API to include native copy_text button (Bot API 7.11+)."""
+    watch_link = stream_link
+    if "/watch/" not in stream_link and Var.URL and stream_link.startswith(Var.URL):
+        watch_link = f"{Var.URL}watch/{stream_link[len(Var.URL):]}"
+    download_link = f"{stream_link}{'&' if '?' in stream_link else '?'}dl=1"
+    exp_btn = (
+        {"text": "♾ Remove Expiry", "callback_data": f"expire:{msg_id}:0"}
+        if has_expiry
+        else {"text": "⏳ Expire 24h", "callback_data": f"expire:{msg_id}:24"}
+    )
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {"text": stream_label, "url": watch_link},
+                    {"text": "🚀 Download", "url": download_link},
+                ],
+                [
+                    {"text": "📋 Copy Link", "copy_text": {"text": stream_link}},
+                    exp_btn,
+                ],
+                [
+                    {"text": "🚫 Revoke Link", "callback_data": f"revoke:{msg_id}"},
+                    {"text": "🔄 Regenerate", "callback_data": f"regen:{msg_id}"},
+                ],
+            ]
+        },
+    }
+    try:
+        url = f"https://api.telegram.org/bot{Var.BOT_TOKEN}/editMessageReplyMarkup"
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    body = await resp.text()
+                    logger.debug(f"copy_text markup update skipped ({resp.status}): {body[:120]}")
+    except Exception as exc:
+        logger.debug(f"copy_text markup update error: {exc}")
 
 OWNER_IDS = Var.OWNER_IDS
 AUTH_CHATS_FILE = os.environ.get("AUTH_CHATS_FILE", "authorized_chats.txt")
@@ -237,7 +289,7 @@ async def channel_or_group_receive_handler(bot: Client, m: Message):
         else:
             log_msg = await m.forward(chat_id=Var.BIN_CHANNEL)
 
-        file_hash = issue_token(log_msg.id, Var.HASH_LENGTH)
+        file_hash = issue_token(log_msg.id, Var.HASH_LENGTH, file_name=get_name(m))
         file_name = quote_plus(get_name(m))
         stream_link = f"{Var.URL}{log_msg.id}/{file_name}?hash={file_hash}"
 
@@ -252,6 +304,7 @@ async def channel_or_group_receive_handler(bot: Client, m: Message):
                     reply_markup=buttons
                 )
                 logger.info(f"Attached inline buttons to channel message {m.id} in {chat_title}")
+                await _apply_copy_text_button(m.chat.id, m.id, log_msg.id, stream_link, stream_label="🎬 Stream Online")
                 return
             except errors.MessageNotModified:
                 return
@@ -259,12 +312,13 @@ async def channel_or_group_receive_handler(bot: Client, m: Message):
                 logger.warning(f"Could not edit channel message: {edit_err}. Replying instead...")
 
         # In Groups: Reply directly to the message
-        await m.reply_text(
+        sent = await m.reply_text(
             text=f"🔗 <b>Direct Link:</b> <code>{stream_link}</code>",
             quote=True,
             parse_mode=ParseMode.HTML,
             reply_markup=buttons
         )
+        await _apply_copy_text_button(m.chat.id, sent.id, log_msg.id, stream_link, stream_label="🎬 Stream Online")
         logger.info(f"Replied with link to message {m.id} in {chat_title}")
 
     except Exception as e:
@@ -305,17 +359,18 @@ async def private_receive_handler(bot: Client, m: Message):
     # Allowed Owner private link generation
     try:
         log_msg = await m.forward(chat_id=Var.BIN_CHANNEL)
-        file_hash = issue_token(log_msg.id, Var.HASH_LENGTH)
+        file_hash = issue_token(log_msg.id, Var.HASH_LENGTH, file_name=get_name(m))
         file_name = quote_plus(get_name(m))
         stream_link = f"{Var.URL}{log_msg.id}/{file_name}?hash={file_hash}"
         short_link = f"{Var.URL}{file_hash}{log_msg.id}"
 
-        await m.reply_text(
+        sent = await m.reply_text(
             text=f"<code>{stream_link}</code>\n\nShortened: {short_link}",
             quote=True,
             parse_mode=ParseMode.HTML,
             reply_markup=_build_link_markup(log_msg.id, stream_link, revoked=False, stream_label="🎬 Stream"),
         )
+        await _apply_copy_text_button(m.chat.id, sent.id, log_msg.id, stream_link, stream_label="🎬 Stream")
         logger.info(f"Generated owner private link: {stream_link}")
     except Exception as e:
         logger.error(f"Error in private media handler: {e}", exc_info=True)
@@ -324,7 +379,7 @@ async def private_receive_handler(bot: Client, m: Message):
 # ========================================================
 # 5. LINK REVOKE & REGENERATE CALLBACK HANDLER
 # ========================================================
-@StreamBot.on_callback_query(filters.regex(r"^(revoke|regen|trustip):(\d+)$"))
+@StreamBot.on_callback_query(filters.regex(r"^(revoke|regen|trustip|expire):(\d+)(?::(\d+))?$"))
 async def link_manage_callback(bot: Client, cb: CallbackQuery):
     uid = cb.from_user.id if cb.from_user else 0
     uname = str(cb.from_user.username) if (cb.from_user and cb.from_user.username) else ""
@@ -351,6 +406,22 @@ async def link_manage_callback(bot: Client, cb: CallbackQuery):
         )
         return await cb.answer(f"✅ Trusted {ip}", show_alert=False)
 
+    if action == "expire":
+        hours = int(cb.matches[0].group(3) or "0")
+        exp_ts = (time.time() + hours * 3600) if hours > 0 else None
+        set_expiry(msg_id, exp_ts)
+        log_msg = await bot.get_messages(Var.BIN_CHANNEL, msg_id)
+        if log_msg and not log_msg.empty:
+            state = get_token_state(msg_id)
+            tok = state[0] if state else ""
+            if tok:
+                file_name = quote_plus(get_name(log_msg))
+                s_link = f"{Var.URL}{msg_id}/{file_name}?hash={tok}"
+                label = "🎬 Stream Online" if cb.message.chat.type.name != "PRIVATE" else "🎬 Stream"
+                await _apply_copy_text_button(cb.message.chat.id, cb.message.id, msg_id, s_link, stream_label=label, has_expiry=(hours > 0))
+        msg_text = f"⏳ Link will expire in {hours}h!" if hours > 0 else "♾ Link expiry removed."
+        return await cb.answer(msg_text, show_alert=False)
+
     if action == "revoke":
         revoke_link(msg_id)
         markup = _build_link_markup(msg_id, revoked=True)
@@ -369,7 +440,7 @@ async def link_manage_callback(bot: Client, cb: CallbackQuery):
     if not log_msg or log_msg.empty:
         return await cb.answer("❌ Media no longer exists in storage channel.", show_alert=True)
 
-    file_hash = issue_token(msg_id, Var.HASH_LENGTH)
+    file_hash = issue_token(msg_id, Var.HASH_LENGTH, file_name=get_name(log_msg))
     file_name = quote_plus(get_name(log_msg))
     stream_link = f"{Var.URL}{msg_id}/{file_name}?hash={file_hash}"
     short_link = f"{Var.URL}{file_hash}{msg_id}"
@@ -415,3 +486,47 @@ async def trust_command_handler(bot: Client, m: Message):
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛡 Trust My Current IP", url=trust_url)]]),
     )
+
+
+@StreamBot.on_message(filters.command("stats") & filters.private)
+async def stats_command(bot: Client, m: Message):
+    if not m.from_user or m.from_user.id not in OWNER_IDS:
+        return
+    s = get_stats(limit=5)
+    lines = [
+        "📊 <b>FileStream Stats</b>",
+        "",
+        f"• Total links: <b>{s['total']}</b>",
+        f"• Active: <b>{s['active']}</b>  |  Revoked: <b>{s['revoked']}</b>  |  Expired: <b>{s['expired']}</b>",
+        f"• Total downloads/streams: <b>{s['total_downloads']}</b>",
+    ]
+    if s["top_files"]:
+        lines.append("")
+        lines.append("<b>Top Files:</b>")
+        for mid, fname, cnt, rev, exp in s["top_files"]:
+            safe = (fname or f"msg_{mid}").replace("<", "&lt;").replace(">", "&gt;")
+            flag = " [revoked]" if rev else (" [expired]" if (exp and time.time() > exp) else "")
+            lines.append(f"• <code>{mid}</code> {safe[:42]} — <b>{cnt}</b>{flag}")
+    await m.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@StreamBot.on_message(filters.command("expire") & filters.private)
+async def expire_command(bot: Client, m: Message):
+    if not m.from_user or m.from_user.id not in OWNER_IDS:
+        return
+    parts = (m.text or "").split()
+    if len(parts) != 3 or not parts[1].isdigit():
+        return await m.reply_text("Usage: <code>/expire &lt;message_id&gt; &lt;hours|off&gt;</code>", parse_mode=ParseMode.HTML)
+    mid = int(parts[1])
+    val = parts[2].lower()
+    if val in ("off", "0", "never"):
+        set_expiry(mid, None)
+        return await m.reply_text(f"♾ Removed expiry for link <code>{mid}</code>.", parse_mode=ParseMode.HTML)
+    try:
+        hours = float(val)
+        if hours <= 0:
+            raise ValueError
+    except ValueError:
+        return await m.reply_text("Hours must be a positive number or <code>off</code>.", parse_mode=ParseMode.HTML)
+    set_expiry(mid, time.time() + hours * 3600)
+    return await m.reply_text(f"⏳ Link <code>{mid}</code> will expire in <b>{hours:g}h</b>.", parse_mode=ParseMode.HTML)
