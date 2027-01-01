@@ -27,11 +27,15 @@ def _build_link_markup(msg_id: int, stream_link: str = "", revoked: bool = False
         return InlineKeyboardMarkup(
             [[InlineKeyboardButton("🔄 Regenerate Link", callback_data=f"regen:{msg_id}")]]
         )
+    watch_link = stream_link
+    if "/watch/" not in stream_link and Var.URL and stream_link.startswith(Var.URL):
+        watch_link = f"{Var.URL}watch/{stream_link[len(Var.URL):]}"
+    download_link = f"{stream_link}{'&' if '?' in stream_link else '?'}dl=1"
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(stream_label, url=stream_link),
-                InlineKeyboardButton("🚀 Download", url=stream_link),
+                InlineKeyboardButton(stream_label, url=watch_link),
+                InlineKeyboardButton("🚀 Download", url=download_link),
             ],
             [
                 InlineKeyboardButton("🚫 Revoke Link", callback_data=f"revoke:{msg_id}"),

@@ -78,6 +78,104 @@ async def trust_ip_handler(request: web.Request):
         text=f"<h3>Trusted IP Added</h3><p><code>{html.escape(client_ip)}</code> is now trusted for owner/approved downloads and will not trigger download limit alerts.</p>",
     )
 
+def _guess_mime_type(file_id, file_name: str) -> str:
+    mime_type = getattr(file_id, "mime_type", None) or ""
+    if not mime_type or mime_type == "application/octet-stream":
+        guessed = mimetypes.guess_type(file_name)[0]
+        if guessed:
+            return guessed
+        return "application/octet-stream"
+    return mime_type
+
+
+def _parse_path_and_hash(request: web.Request):
+    path = request.match_info["path"]
+    match = re.search(r"^([0-9a-f]{%s})(\d+)$" % (Var.HASH_LENGTH), path)
+    if match:
+        return int(match.group(2)), match.group(1), path
+    message_id = int(re.search(r"(\d+)(?:\/\S+)?", path).group(1))
+    secure_hash = request.rel_url.query.get("hash")
+    return message_id, secure_hash, path
+
+
+@routes.get(r"/watch/{path:\S+}", allow_head=True)
+async def watch_handler(request: web.Request):
+    try:
+        message_id, secure_hash, path = _parse_path_and_hash(request)
+        index = min(work_loads, key=work_loads.get)
+        faster_client = multi_clients[index]
+        tg_connect = class_cache.get(faster_client)
+        if tg_connect is None:
+            tg_connect = utils.ByteStreamer(faster_client)
+            class_cache[faster_client] = tg_connect
+        file_id = await tg_connect.get_file_properties(message_id)
+        default_hash = utils.get_hash(file_id.unique_id, Var.HASH_LENGTH)
+        if not link_store.validate_hash(message_id, secure_hash, default_hash):
+            raise InvalidHash
+
+        file_name = utils.get_name(file_id)
+        mime_type = _guess_mime_type(file_id, file_name)
+        qs = f"?hash={html.escape(secure_hash or "", quote=True)}" if secure_hash else ""
+        stream_url = f"/{html.escape(path, quote=True)}{qs}"
+        dl_url = f"{stream_url}{"&" if qs else "?"}dl=1"
+        safe_title = html.escape(file_name)
+        safe_mime = html.escape(mime_type, quote=True)
+
+        if mime_type.startswith("video/"):
+            player = (
+                f'<video controls autoplay playsinline preload="metadata" '
+                f'style="width:100%;max-height:78vh;background:#000;border-radius:10px;">'
+                f'<source src="{stream_url}" type="{safe_mime}">'
+                f'Your browser cannot play this format inline.</video>'
+            )
+        elif mime_type.startswith("audio/"):
+            player = (
+                f'<audio controls autoplay preload="metadata" style="width:100%;">'
+                f'<source src="{stream_url}" type="{safe_mime}"></audio>'
+            )
+        elif mime_type.startswith("image/"):
+            player = f'<img src="{stream_url}" alt="{safe_title}" style="max-width:100%;max-height:78vh;border-radius:10px;">'
+        elif mime_type == "application/pdf":
+            player = f'<iframe src="{stream_url}" style="width:100%;height:78vh;border:0;border-radius:10px;background:#fff;"></iframe>'
+        else:
+            player = f'<p style="color:#cbd5e1;">Inline preview is not available for <code>{safe_mime}</code>. Use the Download button below.</p>'
+
+        page = (
+            "<!doctype html>"
+            "<html lang=\"en\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            f"<title>{safe_title}</title>"
+            "<style>"
+            "body{margin:0;padding:20px;background:#0f172a;color:#f8fafc;"
+            "font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;"
+            "display:flex;flex-direction:column;align-items:center;min-height:100vh;box-sizing:border-box;}"
+            ".wrap{width:100%;max-width:960px;}"
+            "h1{font-size:16px;font-weight:600;margin:0 0 14px;word-break:break-word;}"
+            ".actions{margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;}"
+            "a.btn{display:inline-block;padding:10px 16px;border-radius:8px;text-decoration:none;"
+            "font-size:14px;font-weight:600;background:#2563eb;color:#fff;}"
+            "a.btn.sec{background:#334155;}"
+            "</style></head>"
+            "<body><div class=\"wrap\">"
+            f"<h1>{safe_title}</h1>"
+            f"{player}"
+            "<div class=\"actions\">"
+            f"<a class=\"btn\" href=\"{dl_url}\">Download</a>"
+            f"<a class=\"btn sec\" href=\"{stream_url}\">Direct Stream URL</a>"
+            "</div></div></body></html>"
+        )
+        return web.Response(content_type="text/html", text=page)
+    except InvalidHash as e:
+        raise web.HTTPForbidden(text=e.message)
+    except FIleNotFound as e:
+        raise web.HTTPNotFound(text=e.message)
+    except (AttributeError, BadStatusLine, ConnectionResetError):
+        raise web.HTTPBadRequest(text="Invalid stream link.")
+    except Exception as e:
+        logger.critical(str(e), exc_info=True)
+        raise web.HTTPInternalServerError(text=str(e))
+
+
 @routes.get(r"/{path:\S+}", allow_head=True)
 async def stream_handler(request: web.Request):
     try:
@@ -217,14 +315,17 @@ async def media_streamer(request: web.Request, message_id: int, secure_hash: str
     body = tg_connect.yield_file(
         file_id, index, offset, first_part_cut, last_part_cut, part_count, chunk_size
     )
-    mime_type = file_id.mime_type
     file_name = utils.get_name(file_id)
+    mime_type = _guess_mime_type(file_id, file_name)
+    force_download = request.rel_url.query.get("dl") == "1"
     disposition = "attachment"
 
-    if not mime_type:
-        mime_type = mimetypes.guess_type(file_name)[0] or "application/octet-stream"
-
-    if "video/" in mime_type or "audio/" in mime_type or "/html" in mime_type:
+    if not force_download and (
+        "video/" in mime_type
+        or "audio/" in mime_type
+        or "image/" in mime_type
+        or mime_type == "application/pdf"
+    ):
         disposition = "inline"
 
     return web.Response(
