@@ -47,17 +47,17 @@ func statsText() string {
 	}
 	total, failed := stats.Requests()
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "📊 <b>FileStream Go Stats</b>\n\n")
-	fmt.Fprintf(&sb, "• Uptime: <b>%s</b>\n", utils.TimeFormat(uint64(time.Since(stats.StartTime).Seconds())))
-	fmt.Fprintf(&sb, "• Requests: <b>%d</b> (%d failed)\n", total, failed)
-	fmt.Fprintf(&sb, "• Data served: <b>%s</b>  |  Active streams: <b>%d</b>\n", stats.FormatBytes(stats.BytesServed()), active)
+	fmt.Fprintf(&sb, "📊 FileStream Go Stats\n\n")
+	fmt.Fprintf(&sb, "Uptime: %s\n", utils.TimeFormat(uint64(time.Since(stats.StartTime).Seconds())))
+	fmt.Fprintf(&sb, "Requests: %d (%d failed)\n", total, failed)
+	fmt.Fprintf(&sb, "Data served: %s\nActive streams: %d\n", stats.FormatBytes(stats.BytesServed()), active)
 
 	if ls, err := linkstore.GetStats(5); err == nil && ls != nil {
-		fmt.Fprintf(&sb, "\n<b>Links:</b> Total <b>%d</b>  |  Active <b>%d</b>  |  Revoked <b>%d</b>  |  Expired <b>%d</b>\n",
+		fmt.Fprintf(&sb, "\nLinks: Total %d | Active %d | Revoked %d | Expired %d\n",
 			ls.Total, ls.Active, ls.Revoked, ls.Expired)
-		fmt.Fprintf(&sb, "• Total downloads/streams: <b>%d</b>\n", ls.TotalDownloads)
+		fmt.Fprintf(&sb, "Total downloads/streams: %d\n", ls.TotalDownloads)
 		if len(ls.TopFiles) > 0 {
-			sb.WriteString("\n<b>Top Files:</b>\n")
+			sb.WriteString("\nTop Files:\n")
 			now := float64(time.Now().Unix())
 			for _, f := range ls.TopFiles {
 				name := strings.TrimSpace(f.FileName)
@@ -77,13 +77,13 @@ func statsText() string {
 				} else if f.ExpiresAt != nil && now > *f.ExpiresAt {
 					flag = " [expired]"
 				}
-				fmt.Fprintf(&sb, "• <b>%s</b> (<code>#%d</code>) — <b>%d %s</b>%s\n",
-					escapeHTML(name), f.MessageID, f.DownloadCount, noun, flag)
+				fmt.Fprintf(&sb, "• %s (#%d) — %d %s%s\n",
+					name, f.MessageID, f.DownloadCount, noun, flag)
 			}
 		}
 	}
 	if bots.Len() > 0 {
-		sb.WriteString("\n<b>Workers:</b>")
+		sb.WriteString("\nBots:")
 		sb.WriteString(bots.String())
 	}
 	return sb.String()
