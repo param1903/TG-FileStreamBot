@@ -4,6 +4,7 @@ import (
 	"EverythingSuckz/fsb/config"
 	"EverythingSuckz/fsb/internal/bot"
 	"EverythingSuckz/fsb/internal/cache"
+	"EverythingSuckz/fsb/internal/linkstore"
 	"EverythingSuckz/fsb/internal/routes"
 	"EverythingSuckz/fsb/internal/stats"
 	"EverythingSuckz/fsb/internal/types"
@@ -35,6 +36,10 @@ func runApp(cmd *cobra.Command, args []string) {
 	log := utils.Logger
 	mainLogger := log.Named("Main")
 	mainLogger.Info("Starting server")
+	if err := linkstore.Init(config.ValueOf.LinkStoreDB); err != nil {
+		mainLogger.Fatal("Failed to initialize linkstore DB", zap.Error(err))
+	}
+	defer func() { _ = linkstore.Close() }()
 	router := getRouter(log)
 
 	mainBot, err := bot.StartClient(log)

@@ -51,6 +51,12 @@ type config struct {
 	UsePublicIP    bool         `envconfig:"USE_PUBLIC_IP" default:"false"`
 	AllowedUsers   allowedUsers `envconfig:"ALLOWED_USERS"`
 	OwnerID        int64        `envconfig:"OWNER_ID"`
+	OwnerIDs       allowedUsers `envconfig:"OWNER_IDS"`
+	AuthorizedChats allowedUsers `envconfig:"AUTHORIZED_CHATS"`
+	LinkStoreDB    string       `envconfig:"LINK_STORE_DB" default:"link_tokens.db"`
+	TMDBAPIKey     string       `envconfig:"TMDB_API_KEY"`
+	OMDBAPIKey     string       `envconfig:"OMDB_API_KEY"`
+	TrustSecret    string       `envconfig:"TRUST_SECRET"`
 	MultiTokens    []string
 
 	// stream specific config
@@ -349,4 +355,47 @@ func abs(x int) int {
 		return -x
 	}
 	return x
+}
+
+func IsOwner(userID int64) bool {
+	for _, id := range ValueOf.OwnerIDs {
+		if id == userID {
+			return true
+		}
+	}
+	if ValueOf.OwnerID != 0 && userID == ValueOf.OwnerID {
+		return true
+	}
+	if len(ValueOf.OwnerIDs) == 0 && ValueOf.OwnerID == 0 && len(ValueOf.AllowedUsers) > 0 {
+		return userID == ValueOf.AllowedUsers[0]
+	}
+	return false
+}
+
+func AllOwners() []int64 {
+	seen := make(map[int64]struct{})
+	var out []int64
+	for _, id := range ValueOf.OwnerIDs {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	if ValueOf.OwnerID != 0 {
+		if _, ok := seen[ValueOf.OwnerID]; !ok {
+			seen[ValueOf.OwnerID] = struct{}{}
+			out = append(out, ValueOf.OwnerID)
+		}
+	}
+	if len(out) == 0 && len(ValueOf.AllowedUsers) > 0 {
+		out = append(out, ValueOf.AllowedUsers[0])
+	}
+	return out
+}
+
+func TrustSigningSecret() string {
+	if ValueOf.TrustSecret != "" {
+		return ValueOf.TrustSecret
+	}
+	return ValueOf.BotToken
 }

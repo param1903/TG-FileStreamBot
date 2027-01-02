@@ -2,9 +2,12 @@ package commands
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"EverythingSuckz/fsb/config"
+	"EverythingSuckz/fsb/internal/linkstore"
+	"EverythingSuckz/fsb/internal/stats"
 	"EverythingSuckz/fsb/internal/utils"
 
 	"github.com/celestix/gotgproto/dispatcher"
@@ -12,26 +15,21 @@ import (
 	"github.com/celestix/gotgproto/ext"
 	"github.com/celestix/gotgproto/storage"
 	"github.com/celestix/gotgproto/types"
-	"github.com/gotd/td/telegram/message/styling"
 	"github.com/gotd/td/tg"
 )
 
 func (m *command) LoadStream(dispatcher dispatcher.Dispatcher) {
-	log := m.log.Named("start")
+	log := m.log.Named("stream")
 	defer log.Sugar().Info("Loaded")
-	dispatcher.AddHandler(
-		handlers.NewMessage(nil, sendLink),
-	)
+	dispatcher.AddHandler(handlers.NewMessage(nil, sendLink))
 }
 
 func supportedMediaFilter(m *types.Message) (bool, error) {
-	if not := m.Media == nil; not {
+	if m.Media == nil {
 		return false, dispatcher.EndGroups
 	}
 	switch m.Media.(type) {
-	case *tg.MessageMediaDocument:
-		return true, nil
-	case *tg.MessageMediaPhoto:
+	case *tg.MessageMediaDocument, *tg.MessageMediaPhoto:
 		return true, nil
 	case tg.MessageMediaClass:
 		return false, dispatcher.EndGroups
@@ -41,30 +39,42 @@ func supportedMediaFilter(m *types.Message) (bool, error) {
 }
 
 func sendLink(ctx *ext.Context, u *ext.Update) error {
-	chatId := u.EffectiveChat().GetID()
-	peerChatId := ctx.PeerStorage.GetPeerById(chatId)
-	if peerChatId.Type != int(storage.TypeUser) {
+	if u.EffectiveMessage == nil || u.EffectiveMessage.Media == nil {
 		return dispatcher.EndGroups
 	}
-	if len(config.ValueOf.AllowedUsers) != 0 && !utils.Contains(config.ValueOf.AllowedUsers, chatId) {
-		ctx.Reply(u, ext.ReplyTextString("You are not allowed to use this bot."), nil)
+	if strings.HasPrefix(u.EffectiveMessage.Text, "/") {
 		return dispatcher.EndGroups
 	}
+	chatID := u.EffectiveChat().GetID()
+	senderID := effectiveSenderID(u)
+	peerChat := ctx.PeerStorage.GetPeerById(chatID)
+	isPrivate := peerChat != nil && peerChat.Type == int(storage.TypeUser)
+
+	if isPrivate {
+		if !isAllowedUser(senderID) {
+			ctx.Reply(u, ext.ReplyTextString("You are not allowed to use this bot."), nil)
+			return dispatcher.EndGroups
+		}
+	} else {
+		if !isAuthorizedChat(chatID) {
+			return dispatcher.EndGroups
+		}
+	}
+
 	supported, err := supportedMediaFilter(u.EffectiveMessage)
-	if err != nil {
-		return err
-	}
-	if !supported {
-		ctx.Reply(u, ext.ReplyTextString("Sorry, this message type is unsupported."), nil)
+	if err != nil || !supported {
+		if isPrivate {
+			ctx.Reply(u, ext.ReplyTextString("Sorry, this message type is unsupported."), nil)
+		}
 		return dispatcher.EndGroups
 	}
-	// albums come as separate messages, space out the replies to avoid FLOOD_WAIT
-	if err := utils.SendPacer.Wait(ctx.Context, chatId); err != nil {
-		utils.Logger.Sugar().Debug(err)
+
+	if err := utils.SendPacer.Wait(ctx.Context, chatID); err != nil {
 		return dispatcher.EndGroups
 	}
-	defer utils.SendPacer.Done(chatId)
-	update, err := utils.ForwardMessages(ctx, chatId, config.ValueOf.LogChannelID, u.EffectiveMessage.ID)
+	defer utils.SendPacer.Done(chatID)
+
+	update, err := utils.ForwardMessages(ctx, chatID, config.ValueOf.LogChannelID, u.EffectiveMessage.ID)
 	if err != nil {
 		utils.Logger.Sugar().Error(err)
 		ctx.Reply(u, ext.ReplyTextString(errorText(err)), nil)
@@ -90,55 +100,65 @@ func sendLink(ctx *ext.Context, u *ext.Update) error {
 		ctx.Reply(u, ext.ReplyTextString("Error - unexpected message type"), nil)
 		return dispatcher.EndGroups
 	}
-	doc := msg.Media
-	file, err := utils.FileFromMedia(doc)
+	file, err := utils.FileFromMedia(msg.Media)
 	if err != nil {
 		ctx.Reply(u, ext.ReplyTextString(fmt.Sprintf("Error - %s", err.Error())), nil)
 		return dispatcher.EndGroups
 	}
-	fullHash := utils.PackFile(
-		file.FileName,
-		file.FileSize,
-		file.MimeType,
-		file.ID,
+
+	hash, err := linkstore.IssueToken(messageID, config.ValueOf.HashLength, file.FileName, nil)
+	if err != nil {
+		fullHash := utils.PackFile(file.FileName, file.FileSize, file.MimeType, file.ID)
+		hash = utils.GetShortHash(fullHash)
+	}
+	base := strings.TrimRight(config.ValueOf.Host, "/")
+	streamLink := fmt.Sprintf("%s/stream/%d?hash=%s", base, messageID, url.QueryEscape(hash))
+	watchLink := fmt.Sprintf("%s/watch/%d?hash=%s", base, messageID, url.QueryEscape(hash))
+	dlLink := streamLink + "&d=true"
+
+	text := fmt.Sprintf(
+		"🎬 <b>%s</b>\n📦 Size: <code>%s</code>  |  ID: <code>%d</code>\n\n<b>Watch:</b> <code>%s</code>\n<b>Download:</b> <code>%s</code>",
+		escapeHTML(file.FileName),
+		stats.FormatBytes(file.FileSize),
+		messageID,
+		escapeHTML(watchLink),
+		escapeHTML(dlLink),
 	)
-	hash := utils.GetShortHash(fullHash)
-	link := fmt.Sprintf("%s/stream/%d?hash=%s", config.ValueOf.Host, messageID, hash)
-	text := styling.Code(link)
-	row := tg.KeyboardButtonRow{
-		Buttons: []tg.KeyboardButtonClass{
-			&tg.KeyboardButtonURL{
-				Text: "Download",
-				URL:  link + "&d=true",
-			},
-		},
-	}
-	if strings.Contains(file.MimeType, "video") || strings.Contains(file.MimeType, "audio") || strings.Contains(file.MimeType, "pdf") {
-		row.Buttons = append(row.Buttons, &tg.KeyboardButtonURL{
-			Text: "Stream",
-			URL:  link,
-		})
-	}
-	markup := &tg.ReplyInlineMarkup{
-		Rows: []tg.KeyboardButtonRow{row},
-	}
-	if strings.Contains(link, "http://localhost") {
-		_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), &ext.ReplyOpts{
-			NoWebpage:        false,
-			ReplyToMessageId: u.EffectiveMessage.ID,
-		})
-	} else {
-		_, err = ctx.Reply(u, ext.ReplyTextStyledText(text), &ext.ReplyOpts{
-			Markup:           markup,
-			NoWebpage:        false,
-			ReplyToMessageId: u.EffectiveMessage.ID,
-		})
-	}
+	markup := buildLinkMarkup(messageID, watchLink, dlLink, false)
+	_, err = replyHTML(ctx, u, text, markup, u.EffectiveMessage.ID)
 	if err != nil {
 		utils.Logger.Sugar().Error(err)
-		ctx.Reply(u, ext.ReplyTextString(errorText(err)), nil)
 	}
 	return dispatcher.EndGroups
+}
+
+func buildLinkMarkup(msgID int, watchURL, dlURL string, revoked bool) *tg.ReplyInlineMarkup {
+	if revoked {
+		return &tg.ReplyInlineMarkup{
+			Rows: []tg.KeyboardButtonRow{
+				{Buttons: []tg.KeyboardButtonClass{
+					&tg.KeyboardButtonCallback{Text: "🔄 Regenerate", Data: []byte(fmt.Sprintf("regen:%d", msgID))},
+				}},
+			},
+		}
+	}
+	var rows []tg.KeyboardButtonRow
+	if !strings.Contains(watchURL, "http://localhost") && watchURL != "" {
+		rows = append(rows, tg.KeyboardButtonRow{
+			Buttons: []tg.KeyboardButtonClass{
+				&tg.KeyboardButtonURL{Text: "🎬 Stream", URL: watchURL},
+				&tg.KeyboardButtonURL{Text: "⬇ Download", URL: dlURL},
+			},
+		})
+	}
+	rows = append(rows, tg.KeyboardButtonRow{
+		Buttons: []tg.KeyboardButtonClass{
+			&tg.KeyboardButtonCallback{Text: "🚫 Revoke", Data: []byte(fmt.Sprintf("revoke:%d", msgID))},
+			&tg.KeyboardButtonCallback{Text: "🔄 Regen", Data: []byte(fmt.Sprintf("regen:%d", msgID))},
+			&tg.KeyboardButtonCallback{Text: "⏳ 24h", Data: []byte(fmt.Sprintf("expire:%d:24", msgID))},
+		},
+	})
+	return &tg.ReplyInlineMarkup{Rows: rows}
 }
 
 func errorText(err error) string {

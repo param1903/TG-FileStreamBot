@@ -2,6 +2,7 @@ package routes
 
 import (
 	"EverythingSuckz/fsb/internal/bot"
+	"EverythingSuckz/fsb/internal/linkstore"
 	"EverythingSuckz/fsb/internal/stats"
 	"EverythingSuckz/fsb/internal/stream"
 	"EverythingSuckz/fsb/internal/types"
@@ -70,9 +71,20 @@ func getStreamRoute(ctx *gin.Context) {
 		file.MimeType,
 		file.ID,
 	)
-	if !utils.CheckHash(authHash, expectedHash) {
-		http.Error(w, "invalid hash", http.StatusBadRequest)
+	defaultHash := utils.GetShortHash(expectedHash)
+	if !linkstore.ValidateHash(messageID, authHash, defaultHash) {
+		http.Error(w, "invalid, revoked, or expired hash", http.StatusForbidden)
 		return
+	}
+	if file.FileName != "" {
+		_ = linkstore.SetFileName(messageID, file.FileName)
+	}
+	if r.Method != "HEAD" {
+		ip := clientIP(ctx)
+		cookieTok, _ := ctx.Cookie(linkstore.TrustCookieName)
+		if !linkstore.IsTrustedDevice(cookieTok) && !linkstore.IsTrustedIP(ip) {
+			_, _, _ = linkstore.RecordDownload(messageID, ip, file.FileName)
+		}
 	}
 
 	reqCtx = bot.WithFileDC(reqCtx, file.DC)
