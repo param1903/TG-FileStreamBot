@@ -304,6 +304,16 @@ def get_expiry(message_id: int) -> Optional[float]:
     return row[0] if row and row[0] is not None else None
 
 
+def set_file_name(message_id: int, file_name: str) -> None:
+    if not file_name:
+        return
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE link_tokens SET file_name = ? WHERE message_id = ?",
+            (file_name, message_id),
+        )
+
+
 def get_stats(limit: int = 5) -> dict:
     now = time.time()
     with _connect() as conn:

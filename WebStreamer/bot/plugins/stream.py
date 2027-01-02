@@ -23,7 +23,7 @@ from WebStreamer.utils import get_name
 import aiohttp
 from WebStreamer.utils.link_store import (
     issue_token, revoke_link, trust_ip, get_last_ip,
-    decrement_download, set_expiry, get_token_state, get_stats,
+    decrement_download, set_expiry, get_token_state, get_stats, set_file_name,
     add_authorized_user, remove_authorized_user, is_authorized_user_db, list_authorized_users,
 )
 
@@ -690,6 +690,80 @@ async def trust_command_handler(bot: Client, m: Message):
     )
 
 
+def _human_size(num_bytes: int) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return ""
+    val = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return ""
+
+
+async def _resolve_file_display(bot: Client, msg_id: int, cached_name: str) -> tuple[str, str]:
+    name = (cached_name or "").strip()
+    if name == f"msg_{msg_id}":
+        name = ""
+    size_str = ""
+    if not name:
+        try:
+            msg = await bot.get_messages(Var.BIN_CHANNEL, msg_id)
+            if msg and not getattr(msg, "empty", False):
+                media = getattr(msg, "document", None) or getattr(msg, "video", None) or getattr(msg, "audio", None) or getattr(msg, "animation", None) or getattr(msg, "voice", None) or getattr(msg, "video_note", None)
+                if media and getattr(media, "file_size", None):
+                    size_str = _human_size(media.file_size)
+                resolved = ""
+                try:
+                    resolved = (get_name(msg) or "").strip()
+                except Exception:
+                    resolved = ""
+                if not resolved and getattr(msg, "caption", None):
+                    resolved = msg.caption.strip().splitlines()[0].strip()
+                if not resolved:
+                    for attr, label in (("photo", "Photo"), ("voice", "Voice message"), ("video_note", "Video note"), ("sticker", "Sticker"), ("animation", "GIF")):
+                        if getattr(msg, attr, None):
+                            resolved = label
+                            break
+                if resolved:
+                    name = resolved
+                    set_file_name(msg_id, name)
+        except Exception:
+            pass
+    if not name:
+        name = f"File #{msg_id}"
+    return name, size_str
+
+
+async def _format_user_id_entry(bot: Client, raw_id: str, fallback_label: str = "") -> str:
+    uid_str = str(raw_id).strip()
+    safe_id = html.escape(uid_str)
+    if not uid_str.lstrip("-").isdigit():
+        return f"• <code>{safe_id}</code>"
+    uid = int(uid_str)
+    name = ""
+    username = ""
+    try:
+        u = await bot.get_users(uid)
+        parts = [p for p in (getattr(u, "first_name", None), getattr(u, "last_name", None)) if p]
+        name = " ".join(parts).strip()
+        username = (getattr(u, "username", None) or "").strip()
+    except Exception:
+        pass
+    details = []
+    if name:
+        details.append(html.escape(name))
+    elif fallback_label:
+        details.append(html.escape(fallback_label))
+    if username:
+        details.append(f"@{html.escape(username)}")
+    if details:
+        if len(details) == 2:
+            return f"• <code>{safe_id}</code> — {details[0]} ({details[1]})"
+        return f"• <code>{safe_id}</code> — {details[0]}"
+    return f"• <code>{safe_id}</code> — <i>name unavailable</i>"
+
+
 @StreamBot.on_message(filters.command("stats"))
 async def stats_command(bot: Client, m: Message):
     if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
@@ -706,9 +780,12 @@ async def stats_command(bot: Client, m: Message):
         lines.append("")
         lines.append("<b>Top Files:</b>")
         for mid, fname, cnt, rev, exp in s["top_files"]:
-            safe = (fname or f"msg_{mid}").replace("<", "&lt;").replace(">", "&gt;")
+            display_name, size_str = await _resolve_file_display(bot, mid, fname)
+            safe_name = html.escape(display_name[:60] + ("…" if len(display_name) > 60 else ""))
+            meta = f"<code>#{mid}</code>" + (f" · {size_str}" if size_str else "")
+            noun = "download" if cnt == 1 else "downloads"
             flag = " [revoked]" if rev else (" [expired]" if (exp and time.time() > exp) else "")
-            lines.append(f"• <code>{mid}</code> {safe[:42]} — <b>{cnt}</b>{flag}")
+            lines.append(f"• <b>{safe_name}</b> ({meta}) — <b>{cnt} {noun}</b>{flag}")
     await _send_owner_private_or_reply(bot, m, "\n".join(lines))
 
 
@@ -741,12 +818,12 @@ async def users_command(bot: Client, m: Message):
     lines = ["👥 <b>Access List</b>", ""]
     lines.append("<b>Owners</b> (<code>.env OWNER_IDS</code>):")
     for oid in sorted(OWNER_IDS):
-        lines.append(f"• <code>{oid}</code>")
+        lines.append(await _format_user_id_entry(bot, str(oid)))
     lines.append("")
     lines.append("<b>Static Allowed Users</b> (<code>.env ALLOWED_USERS</code>):")
     if Var.ALLOWED_USERS:
         for entry in Var.ALLOWED_USERS:
-            lines.append(f"• <code>{html.escape(entry)}</code>")
+            lines.append(await _format_user_id_entry(bot, entry))
     else:
         lines.append("• <i>none</i>")
     dyn = list_authorized_users()
@@ -754,9 +831,7 @@ async def users_command(bot: Client, m: Message):
     lines.append("<b>Dynamic Authorized Users</b> (DB via <code>/auth</code>):")
     if dyn:
         for uid, _added_by, label, _ts in dyn:
-            safe_lbl = html.escape(label) if label else ""
-            suffix = f" — {safe_lbl}" if safe_lbl else ""
-            lines.append(f"• <code>{uid}</code>{suffix}")
+            lines.append(await _format_user_id_entry(bot, str(uid), fallback_label=label or ""))
     else:
         lines.append("• <i>none</i>")
     lines.append("")
