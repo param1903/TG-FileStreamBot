@@ -285,6 +285,7 @@ func getWatchRoute(ctx *gin.Context) {
   <div class="seek-flash right" id="flashR">+10s ⏩</div>
   <div class="osd" id="osd"></div>
   <div class="fs-bar" id="fsBar">
+    <select id="fsAudio" aria-label="Audio track" style="display:none;"><option value="">🎧 Default</option></select>
     <select id="fsSpeed" aria-label="Playback speed">
       <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
       <option value="1" selected>1x</option><option value="1.25">1.25x</option>
@@ -354,6 +355,7 @@ h1{font-size:17px;font-weight:600;margin:0 0 6px;word-break:break-word;}
 .sub{font-size:13px;color:var(--muted);margin:0 0 14px;}
 .player-wrap{position:relative;background:#000;border-radius:12px;overflow:hidden;border:1px solid var(--border);}
 video{width:100%%;max-height:76vh;display:block;background:#000;}
+video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px);}
 .seek-flash{position:absolute;top:50%%;transform:translateY(-50%%);background:rgba(15,23,42,.82);color:#fff;padding:10px 14px;border-radius:10px;font-weight:600;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:8;}
 .seek-flash.left{left:18px;}.seek-flash.right{right:18px;}.seek-flash.show{opacity:1;}
 .osd{position:absolute;top:22px;left:50%%;transform:translateX(-50%%);background:rgba(15,23,42,.86);color:#fff;padding:9px 16px;border-radius:999px;font-weight:600;font-size:15px;opacity:0;pointer-events:none;transition:opacity .18s;z-index:12;border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(6px);}
@@ -566,6 +568,7 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
 
   // Multi-audio track switcher (ffprobe + ffmpeg live remux) with native-style overlay bar
   var audioSel = document.getElementById('audioSel');
+  var fsAudio = document.getElementById('fsAudio');
   var remuxBar = document.getElementById('remuxBar');
   var rmPlay = document.getElementById('rmPlay');
   var rmMute = document.getElementById('rmMute');
@@ -574,6 +577,36 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
   var remuxSeek = document.getElementById('remuxSeek');
   var baseOffset = 0, realDuration = 0, seekingRemux = false;
   var curAudioURL = rel;
+  var rawSubVTT = '', rawSubLabel = '';
+  function parseVTTTs(ts){
+    var p = ts.split(':');
+    return parseInt(p[0],10)*3600 + parseInt(p[1],10)*60 + parseFloat(p[2]);
+  }
+  function fmtVTTTs(sec){
+    if (sec < 0) sec = 0;
+    var h = Math.floor(sec/3600), m = Math.floor((sec%%3600)/60), s = (sec%%60).toFixed(3);
+    return (h<10?'0':'')+h+':'+(m<10?'0':'')+m+':'+(parseFloat(s)<10?'0':'')+s;
+  }
+  function mountShiftedSub(){
+    var prev = vid.querySelector('track[data-managed="1"]');
+    if (prev) prev.remove();
+    if (!rawSubVTT) return;
+    var shifted = rawSubVTT;
+    if (baseOffset > 0) {
+      shifted = rawSubVTT.replace(/(\d{2}:\d{2}:\d{2}\.\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}\.\d{3})/g, function(_, a, b){
+        var na = parseVTTTs(a) - baseOffset, nb = parseVTTTs(b) - baseOffset;
+        if (nb < 0) return '00:00:00.000 --> 00:00:00.001';
+        return fmtVTTTs(na) + ' --> ' + fmtVTTTs(nb);
+      });
+    }
+    var blob = new Blob([shifted], {type:'text/vtt'});
+    var track = document.createElement('track');
+    track.kind = 'subtitles'; track.label = rawSubLabel || 'English';
+    track.srclang = 'en'; track.default = true; track.setAttribute('data-managed', '1');
+    track.src = URL.createObjectURL(blob);
+    vid.appendChild(track);
+    setTimeout(function(){ if (vid.textTracks.length) vid.textTracks[vid.textTracks.length-1].mode = 'showing'; }, 80);
+  }
   function syncRemuxIcons(){
     if (rmPlay) rmPlay.textContent = vid.paused ? '▶' : '⏸';
     if (rmMute) rmMute.textContent = (vid.muted || vid.volume === 0) ? '🔇' : '🔊';
@@ -582,7 +615,28 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     baseOffset = Math.max(0, Math.floor(sec));
     vid.src = '/audio/remux/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash) + '&a=' + encodeURIComponent(idx) + '&ss=' + baseOffset;
     if (!wasPaused) vid.play().catch(function(){});
+    mountShiftedSub();
     syncRemuxIcons();
+  }
+  function switchAudioTrack(idx){
+    var target = baseOffset + (vid.currentTime || 0);
+    var wasPaused = vid.paused;
+    if (audioSel) audioSel.value = idx;
+    if (fsAudio) fsAudio.value = idx;
+    if (idx === '') {
+      baseOffset = 0;
+      vid.controls = true;
+      if (remuxBar) remuxBar.classList.remove('show');
+      vid.src = curAudioURL;
+      vid.addEventListener('loadedmetadata', function(){ if (target > 1) vid.currentTime = target; if (!wasPaused) vid.play().catch(function(){}); mountShiftedSub(); }, {once:true});
+      showOSD('🎧 Default (Direct)');
+    } else {
+      vid.controls = false;
+      if (remuxBar) { remuxBar.classList.add('show'); remuxBar.classList.remove('idle'); }
+      loadRemuxAt(idx, target, wasPaused);
+      var sel = audioSel || fsAudio;
+      if (sel && sel.options[sel.selectedIndex]) showOSD(sel.options[sel.selectedIndex].textContent);
+    }
   }
   if (rmPlay) rmPlay.addEventListener('click', function(){ if (vid.paused) vid.play().catch(function(){}); else vid.pause(); syncRemuxIcons(); });
   if (rmMute) rmMute.addEventListener('click', function(){ vid.muted = !vid.muted; syncRemuxIcons(); });
@@ -605,27 +659,12 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
         opt.value = String(t.index);
         opt.textContent = '🎧 ' + t.label;
         audioSel.appendChild(opt);
+        if (fsAudio) fsAudio.appendChild(opt.cloneNode(true));
       });
-      if (needsShow) audioSel.style.display = '';
+      if (needsShow) { audioSel.style.display = ''; if (fsAudio) fsAudio.style.display = ''; }
     }).catch(function(){});
-    audioSel.addEventListener('change', function(){
-      var target = baseOffset + (vid.currentTime || 0);
-      var wasPaused = vid.paused;
-      var idx = audioSel.value;
-      if (idx === '') {
-        baseOffset = 0;
-        vid.controls = true;
-        if (remuxBar) remuxBar.classList.remove('show');
-        vid.src = curAudioURL;
-        vid.addEventListener('loadedmetadata', function(){ if (target > 1) vid.currentTime = target; if (!wasPaused) vid.play().catch(function(){}); }, {once:true});
-        showOSD('🎧 Default (Direct)');
-      } else {
-        vid.controls = false;
-        if (remuxBar) { remuxBar.classList.add('show'); remuxBar.classList.remove('idle'); }
-        loadRemuxAt(idx, target, wasPaused);
-        showOSD(audioSel.options[audioSel.selectedIndex].textContent);
-      }
-    });
+    audioSel.addEventListener('change', function(){ switchAudioTrack(audioSel.value); });
+    if (fsAudio) fsAudio.addEventListener('change', function(){ switchAudioTrack(fsAudio.value); });
     if (remuxSeek) {
       remuxSeek.addEventListener('input', function(){ seekingRemux = true; if (remuxTime) remuxTime.textContent = fmtTime(remuxSeek.value) + ' / ' + fmtTime(realDuration); });
       remuxSeek.addEventListener('change', function(){ seekingRemux = false; if (audioSel.value !== '') { loadRemuxAt(audioSel.value, parseFloat(remuxSeek.value) || 0, vid.paused); showOSD('⏩ ' + fmtTime(remuxSeek.value)); } });
@@ -655,17 +694,14 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
       });
     }).catch(function(){ autoSubSel.options[0].textContent = '🌐 Subs unavailable'; });
     autoSubSel.addEventListener('change', function(){
-      var prev = vid.querySelector('track[data-auto="1"]');
-      if (prev) prev.remove();
       var u = autoSubSel.value;
-      if (!u) return;
-      var track = document.createElement('track');
-      track.kind = 'subtitles'; track.label = autoSubSel.options[autoSubSel.selectedIndex].textContent;
-      track.srclang = 'en'; track.default = true; track.setAttribute('data-auto', '1');
-      track.src = '/subs/vtt?u=' + encodeURIComponent(u);
-      vid.appendChild(track);
-      track.addEventListener('load', function(){ if (vid.textTracks.length) vid.textTracks[vid.textTracks.length-1].mode = 'showing'; });
-      showOSD('💬 ' + track.label);
+      if (!u) { rawSubVTT = ''; mountShiftedSub(); return; }
+      rawSubLabel = autoSubSel.options[autoSubSel.selectedIndex].textContent;
+      fetch('/subs/vtt?u=' + encodeURIComponent(u)).then(function(r){ return r.text(); }).then(function(txt){
+        rawSubVTT = txt;
+        mountShiftedSub();
+        showOSD('💬 ' + rawSubLabel);
+      }).catch(function(){ showOSD('Subtitle load failed'); });
     });
   }
 

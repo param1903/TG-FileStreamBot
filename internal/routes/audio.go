@@ -176,7 +176,7 @@ func getAudioRemuxRoute(ctx *gin.Context) {
 
 	args := []string{"-loglevel", "error", "-nostdin"}
 	if startSec > 0.5 {
-		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec))
+		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec), "-noaccurate_seek")
 	}
 	args = append(args,
 		"-i", fsbLocalStreamURL(msgID, hash),
@@ -184,6 +184,8 @@ func getAudioRemuxRoute(ctx *gin.Context) {
 		"-map", fmt.Sprintf("0:a:%d", trackIdx),
 		"-c:v", "copy",
 		"-c:a", "aac", "-b:a", "192k", "-ac", "2",
+		"-af", "aresample=async=1",
+		"-avoid_negative_ts", "make_zero",
 		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
 		"-f", "mp4",
 		"pipe:1",
