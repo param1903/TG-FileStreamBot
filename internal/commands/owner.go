@@ -18,6 +18,7 @@ import (
 	"github.com/celestix/gotgproto/dispatcher/handlers"
 	"github.com/celestix/gotgproto/ext"
 	"github.com/celestix/gotgproto/storage"
+	"github.com/celestix/gotgproto/types"
 	"github.com/gotd/td/telegram/message/styling"
 	"github.com/gotd/td/tg"
 )
@@ -78,7 +79,7 @@ func escapeHTML(s string) string {
 	return html.EscapeString(s)
 }
 
-func replyHTML(ctx *ext.Context, u *ext.Update, text string, markup *tg.ReplyInlineMarkup, replyTo int) (*tg.Message, error) {
+func replyHTML(ctx *ext.Context, u *ext.Update, text string, markup *tg.ReplyInlineMarkup, replyTo int) (*types.Message, error) {
 	opts := &ext.ReplyOpts{
 		NoWebpage:        true,
 		Markup:           markup,
