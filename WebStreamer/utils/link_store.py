@@ -359,6 +359,16 @@ def revoke_link(message_id: int, fallback_token: str = "") -> None:
         )
 
 
+def revoke_all_links() -> int:
+    now = time.time()
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE link_tokens SET revoked = 1, updated_at = ? WHERE revoked = 0",
+            (now,),
+        )
+        return cur.rowcount or 0
+
+
 def validate_hash(message_id: int, secure_hash: Optional[str], default_hash: str) -> bool:
     if not secure_hash:
         return False

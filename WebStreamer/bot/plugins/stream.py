@@ -22,7 +22,7 @@ from WebStreamer.bot import StreamBot, logger
 from WebStreamer.utils import get_name
 import aiohttp
 from WebStreamer.utils.link_store import (
-    issue_token, revoke_link, trust_ip, get_last_ip,
+    issue_token, revoke_link, revoke_all_links, trust_ip, get_last_ip,
     decrement_download, set_expiry, get_token_state, get_stats, set_file_name,
     add_authorized_user, remove_authorized_user, is_authorized_user_db, list_authorized_users,
 )
@@ -874,6 +874,49 @@ async def revoke_command(bot: Client, m: Message):
     )
 
 
+@StreamBot.on_message(filters.command(["revokeall", "revoke_all"]))
+async def revoke_all_command(bot: Client, m: Message):
+    if not _is_owner_user(m.from_user) or not _is_command_chat_allowed(m.chat):
+        return
+    s = get_stats(limit=1)
+    active_count = s["active"]
+    already_revoked = s["revoked"]
+    if active_count == 0 and already_revoked >= s["total"]:
+        return await m.reply_text("✅ No active links to revoke.", parse_mode=ParseMode.HTML, quote=True)
+    markup = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"⚠️ Revoke All ({active_count} active)", callback_data="revall:confirm"),
+            InlineKeyboardButton("✖️ Cancel", callback_data="revall:cancel"),
+        ]
+    ])
+    await m.reply_text(
+        f"⚠️ <b>Revoke ALL FileStream links?</b>\n\n"
+        f"• Active links: <b>{active_count}</b>\n"
+        f"• Already revoked: <b>{already_revoked}</b>\n\n"
+        "<i>Media stays safely in storage. Whenever you need a file again, just tap 🔄 Regenerate on its message for a new link.</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=markup,
+        quote=True,
+    )
+
+
+@StreamBot.on_callback_query(filters.regex(r"^revall:(confirm|cancel)$"))
+async def revoke_all_callback(bot: Client, cb: CallbackQuery):
+    if not _is_owner_user(cb.from_user):
+        return await cb.answer("⛔ Only the bot owner can revoke links.", show_alert=True)
+    action = cb.matches[0].group(1)
+    if action == "cancel":
+        await cb.message.edit_text("❎ <b>Cancelled</b> — no links were revoked.", parse_mode=ParseMode.HTML)
+        return await cb.answer("Cancelled", show_alert=False)
+    count = revoke_all_links()
+    await cb.message.edit_text(
+        f"🚫 <b>Revoked {count} link(s).</b>\n\n"
+        "<i>All old links are now invalid. Media stays in storage — tap 🔄 Regenerate on any file message to issue a new link.</i>",
+        parse_mode=ParseMode.HTML,
+    )
+    await cb.answer(f"🚫 Revoked {count} link(s)", show_alert=False)
+
+
 @StreamBot.on_message(filters.command("help"))
 async def help_command(bot: Client, m: Message):
     if not _is_command_chat_allowed(m.chat):
@@ -898,6 +941,7 @@ async def help_command(bot: Client, m: Message):
         lines.append("• <code>/chats</code> — list authorized groups &amp; channels")
         lines.append("• <code>/stats</code> — link &amp; download stats")
         lines.append("• <code>/revoke &lt;msg_id&gt;</code> — revoke a link")
+        lines.append("• <code>/revokeall</code> — revoke all active links (with confirm)")
         lines.append("• <code>/expire &lt;msg_id&gt; &lt;hours|off&gt;</code> — set/remove expiry")
         lines.append("• <code>/vps</code> / <code>/bots</code> — VPS health &amp; service controls")
     await m.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, quote=True)
