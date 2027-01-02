@@ -298,8 +298,10 @@ func getWatchRoute(ctx *gin.Context) {
     <button id="rmPlay" type="button" aria-label="Play/Pause">⏸</button>
     <span id="remuxTime">0:00 / 0:00</span>
     <input id="remuxSeek" type="range" min="0" max="100" value="0" aria-label="Seek">
-    <button id="rmMute" type="button" aria-label="Mute">🔊</button>
-    <input id="rmVol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume" style="max-width:74px;flex:0 0 74px;">
+    <div class="vol-wrap">
+      <button id="rmMute" type="button" aria-label="Mute">🔊</button>
+      <input id="rmVol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+    </div>
     <button id="rmFs" type="button" aria-label="Fullscreen">⛶</button>
   </div>
   <div class="next-card" id="nextCard" style="display:none;">
@@ -376,6 +378,9 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
 .remux-bar button{background:none;border:0;color:#fff;font-size:16px;cursor:pointer;padding:4px 6px;line-height:1;}
 .remux-bar span{font-size:12.5px;color:#f1f5f9;font-variant-numeric:tabular-nums;white-space:nowrap;}
 .remux-bar input[type=range]{flex:1;accent-color:#3b82f6;cursor:pointer;height:4px;}
+.vol-wrap{display:inline-flex;align-items:center;gap:0;}
+.vol-wrap #rmVol{width:0;opacity:0;padding:0;margin:0;flex:0 0 auto;pointer-events:none;transition:width .2s ease,opacity .2s ease,margin .2s ease;}
+.vol-wrap:hover #rmVol,.vol-wrap:focus-within #rmVol{width:74px;opacity:1;margin:0 4px 0 2px;pointer-events:auto;}
 .next-card{position:absolute;right:16px;bottom:62px;background:rgba(15,23,42,.94);border:1px solid #334155;border-radius:12px;padding:14px 16px;max-width:290px;z-index:9;}
 .next-title{font-size:13px;margin-bottom:4px;}.next-sub{font-size:12px;color:#94a3b8;margin-bottom:10px;}.next-actions{display:flex;gap:8px;}
 .tools,.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;}

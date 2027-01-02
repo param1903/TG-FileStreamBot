@@ -40,7 +40,8 @@ var (
 	subCache  = map[string]subCacheEntry{}
 	subClient = &http.Client{Timeout: 7 * time.Second}
 
-	reIMDbID = regexp.MustCompile(`^tt\d{5,12}$`)
+	reIMDbID   = regexp.MustCompile(`^tt\d{5,12}$`)
+	reIMDbFind = regexp.MustCompile(`tt\d{5,12}`)
 	reSRTTs  = regexp.MustCompile(`(\d{2}:\d{2}:\d{2}),(\d{3})`)
 	reSExx   = regexp.MustCompile(`(?i)\bS(\d{1,2})E(\d{1,2})\b`)
 
@@ -67,18 +68,7 @@ var (
 )
 
 func extractIMDbID(imdbURL string) string {
-	idx := strings.Index(imdbURL, "tt")
-	if idx < 0 {
-		return ""
-	}
-	rest := imdbURL[idx:]
-	if end := strings.IndexAny(rest, "/?#"); end > 0 {
-		rest = rest[:end]
-	}
-	if reIMDbID.MatchString(rest) {
-		return rest
-	}
-	return ""
+	return reIMDbFind.FindString(imdbURL)
 }
 
 func parseSeasonEp(filename string) (int, int) {
