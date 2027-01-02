@@ -29,6 +29,8 @@ func (e *allRoutes) LoadExtras(r *Route) {
 	r.Engine.GET("/playlist/:playlistID", getPlaylistRoute)
 	r.Engine.GET("/subs/search", getSubsSearchRoute)
 	r.Engine.GET("/subs/vtt", getSubsVTTRoute)
+	r.Engine.GET("/audio/tracks/:messageID", getAudioTracksRoute)
+	r.Engine.GET("/audio/remux/:messageID", getAudioRemuxRoute)
 }
 
 func clientIP(ctx *gin.Context) string {
@@ -317,6 +319,7 @@ func getWatchRoute(ctx *gin.Context) {
   <button class="btn sec sm" id="pipBtn" type="button">📺 PiP</button>
   <button class="btn sec sm" id="lockBtn" type="button">🔒 Lock</button>
   <button class="btn sec sm" id="nightBtn" type="button">🌙 Night</button>
+  <select id="audioSel" class="btn sec sm" aria-label="Audio track" style="display:none;"><option value="">🎧 Audio (Default)</option></select>
   ` + autoSubOpt + `
   <label class="btn sec sm" style="cursor:pointer;">💬 Subtitles (.srt/.vtt)<input id="subInput" type="file" accept=".srt,.vtt" style="display:none;"></label>
   <select id="speedSel" class="btn sec sm" aria-label="Playback speed">
@@ -547,6 +550,44 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     reader.readAsText(f);
   });
 
+  // Multi-audio track switcher (ffprobe + ffmpeg live remux)
+  var audioSel = document.getElementById('audioSel');
+  var baseOffset = 0;
+  var curAudioURL = rel;
+  if (audioSel) {
+    var fsMsgID = %d, fsHash = %q;
+    fetch('/audio/tracks/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash)).then(function(r){ return r.json(); }).then(function(d){
+      var tracks = (d && d.tracks) || [];
+      if (!tracks.length) return;
+      var needsShow = tracks.length > 1;
+      tracks.forEach(function(t){
+        var c = (t.codec || '').toLowerCase();
+        if (c === 'ac3' || c === 'eac3' || c === 'dts' || c === 'truehd' || c === 'flac') needsShow = true;
+        var opt = document.createElement('option');
+        opt.value = String(t.index);
+        opt.textContent = '🎧 ' + t.label;
+        audioSel.appendChild(opt);
+      });
+      if (needsShow) audioSel.style.display = '';
+    }).catch(function(){});
+    audioSel.addEventListener('change', function(){
+      var target = baseOffset + (vid.currentTime || 0);
+      var wasPaused = vid.paused;
+      var idx = audioSel.value;
+      if (idx === '') {
+        baseOffset = 0;
+        vid.src = curAudioURL;
+        vid.addEventListener('loadedmetadata', function(){ if (target > 1) vid.currentTime = target; if (!wasPaused) vid.play().catch(function(){}); }, {once:true});
+        showOSD('🎧 Default (Direct)');
+      } else {
+        baseOffset = target;
+        vid.src = '/audio/remux/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash) + '&a=' + encodeURIComponent(idx) + '&ss=' + Math.floor(target);
+        if (!wasPaused) vid.play().catch(function(){});
+        showOSD(audioSel.options[audioSel.selectedIndex].textContent);
+      }
+    });
+  }
+
   // Multi-provider English auto-subtitles
   var autoSubSel = document.getElementById('autoSubSel');
   var imdbID = %q, subSeason = %d, subEp = %d;
@@ -598,7 +639,7 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
 		playerHTML, videoTools, codecHint,
 		html.EscapeString(dlPath), html.EscapeString(streamPath), html.EscapeString(streamPath),
 		metaHTML, episodesHTML,
-		streamPath, messageID, imdbID, subSeason, subEp, nextURL, nextTitle,
+		streamPath, messageID, messageID, authHash, imdbID, subSeason, subEp, nextURL, nextTitle,
 	)
 	ctx.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
 }
