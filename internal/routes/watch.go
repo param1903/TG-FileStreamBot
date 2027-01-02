@@ -299,6 +299,7 @@ func getWatchRoute(ctx *gin.Context) {
     <span id="remuxTime">0:00 / 0:00</span>
     <input id="remuxSeek" type="range" min="0" max="100" value="0" aria-label="Seek">
     <button id="rmMute" type="button" aria-label="Mute">🔊</button>
+    <input id="rmVol" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume" style="max-width:74px;flex:0 0 74px;">
     <button id="rmFs" type="button" aria-label="Fullscreen">⛶</button>
   </div>
   <div class="next-card" id="nextCard" style="display:none;">
@@ -556,12 +557,10 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
       if (f.name.toLowerCase().endsWith('.srt')) {
         txt = 'WEBVTT\n\n' + txt.replace(/\r+/g,'').replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g,'$1.$2');
       }
-      var blob = new Blob([txt], {type:'text/vtt'});
-      var track = document.createElement('track');
-      track.kind = 'subtitles'; track.label = f.name; track.srclang = 'en'; track.default = true;
-      track.src = URL.createObjectURL(blob);
-      vid.appendChild(track);
-      if (vid.textTracks.length) vid.textTracks[vid.textTracks.length-1].mode = 'showing';
+      rawSubVTT = txt;
+      rawSubLabel = f.name;
+      mountShiftedSub();
+      showOSD('💬 ' + f.name);
     };
     reader.readAsText(f);
   });
@@ -572,6 +571,7 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
   var remuxBar = document.getElementById('remuxBar');
   var rmPlay = document.getElementById('rmPlay');
   var rmMute = document.getElementById('rmMute');
+  var rmVol = document.getElementById('rmVol');
   var rmFs = document.getElementById('rmFs');
   var remuxTime = document.getElementById('remuxTime');
   var remuxSeek = document.getElementById('remuxSeek');
@@ -605,11 +605,16 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
     track.srclang = 'en'; track.default = true; track.setAttribute('data-managed', '1');
     track.src = URL.createObjectURL(blob);
     vid.appendChild(track);
-    setTimeout(function(){ if (vid.textTracks.length) vid.textTracks[vid.textTracks.length-1].mode = 'showing'; }, 80);
+    var showIt = function(){ if (track.track) track.track.mode = 'showing'; };
+    track.addEventListener('load', showIt);
+    setTimeout(showIt, 120);
   }
+  vid.addEventListener('loadeddata', function(){ if (rawSubVTT) { var t = vid.querySelector('track[data-managed="1"]'); if (t && t.track) t.track.mode = 'showing'; } });
+  vid.addEventListener('playing', function(){ if (rawSubVTT) { var t = vid.querySelector('track[data-managed="1"]'); if (t && t.track) t.track.mode = 'showing'; } });
   function syncRemuxIcons(){
     if (rmPlay) rmPlay.textContent = vid.paused ? '▶' : '⏸';
     if (rmMute) rmMute.textContent = (vid.muted || vid.volume === 0) ? '🔇' : '🔊';
+    if (rmVol) rmVol.value = vid.muted ? '0' : String(vid.volume);
   }
   function loadRemuxAt(idx, sec, wasPaused){
     baseOffset = Math.max(0, Math.floor(sec));
@@ -640,6 +645,8 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
   }
   if (rmPlay) rmPlay.addEventListener('click', function(){ if (vid.paused) vid.play().catch(function(){}); else vid.pause(); syncRemuxIcons(); });
   if (rmMute) rmMute.addEventListener('click', function(){ vid.muted = !vid.muted; syncRemuxIcons(); });
+  if (rmVol) rmVol.addEventListener('input', function(){ vid.volume = parseFloat(rmVol.value); vid.muted = (vid.volume === 0); syncRemuxIcons(); });
+  vid.addEventListener('volumechange', syncRemuxIcons);
   if (rmFs) rmFs.addEventListener('click', toggleWrapFullscreen);
   vid.addEventListener('click', function(){ if (audioSel && audioSel.value !== '') { if (vid.paused) vid.play().catch(function(){}); else vid.pause(); syncRemuxIcons(); } });
   vid.addEventListener('play', syncRemuxIcons);
