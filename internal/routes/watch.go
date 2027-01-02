@@ -276,6 +276,15 @@ func getWatchRoute(ctx *gin.Context) {
   </video>
   <div class="seek-flash left" id="flashL">⏪ -10s</div>
   <div class="seek-flash right" id="flashR">+10s ⏩</div>
+  <div class="osd" id="osd"></div>
+  <div class="fs-bar" id="fsBar">
+    <select id="fsSpeed" aria-label="Playback speed">
+      <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
+      <option value="1" selected>1x</option><option value="1.25">1.25x</option>
+      <option value="1.5">1.5x</option><option value="2">2x</option>
+    </select>
+    <button id="fsToggleBtn" type="button" title="Fullscreen (F)">⛶</button>
+  </div>
   <div class="lock-overlay" id="lockOverlay"><button id="unlockBtn" type="button">🔓 Tap to Unlock</button></div>
   <div class="next-card" id="nextCard" style="display:none;">
     <div class="next-title">Next: <b id="nextName"></b></div>
@@ -325,8 +334,16 @@ h1{font-size:17px;font-weight:600;margin:0 0 6px;word-break:break-word;}
 .sub{font-size:13px;color:var(--muted);margin:0 0 14px;}
 .player-wrap{position:relative;background:#000;border-radius:12px;overflow:hidden;border:1px solid var(--border);}
 video{width:100%%;max-height:76vh;display:block;background:#000;}
-.seek-flash{position:absolute;top:50%%;transform:translateY(-50%%);background:rgba(15,23,42,.82);color:#fff;padding:10px 14px;border-radius:10px;font-weight:600;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;}
+.seek-flash{position:absolute;top:50%%;transform:translateY(-50%%);background:rgba(15,23,42,.82);color:#fff;padding:10px 14px;border-radius:10px;font-weight:600;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:8;}
 .seek-flash.left{left:18px;}.seek-flash.right{right:18px;}.seek-flash.show{opacity:1;}
+.osd{position:absolute;top:22px;left:50%%;transform:translateX(-50%%);background:rgba(15,23,42,.86);color:#fff;padding:9px 16px;border-radius:999px;font-weight:600;font-size:15px;opacity:0;pointer-events:none;transition:opacity .18s;z-index:12;border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(6px);}
+.osd.show{opacity:1;}
+.fs-bar{position:absolute;top:14px;right:14px;display:flex;gap:6px;align-items:center;z-index:11;opacity:1;transition:opacity .25s;}
+.fs-bar.idle{opacity:0;pointer-events:none;}
+.fs-bar select,.fs-bar button{background:rgba(15,23,42,.78);color:#fff;border:1px solid rgba(255,255,255,.2);border-radius:8px;padding:6px 10px;font-size:13px;font-weight:600;cursor:pointer;backdrop-filter:blur(6px);font-family:inherit;}
+.fs-bar select:hover,.fs-bar button:hover{background:rgba(30,41,59,.92);}
+.player-wrap:fullscreen video,.player-wrap:-webkit-full-screen video{width:100vw;height:100vh;max-height:none;object-fit:contain;}
+.player-wrap:fullscreen,.player-wrap:-webkit-full-screen{width:100vw;height:100vh;border:0;border-radius:0;display:flex;align-items:center;justify-content:center;background:#000;}
 .lock-overlay{display:none;position:absolute;inset:0;background:rgba(0,0,0,.35);align-items:flex-end;justify-content:center;padding:24px;z-index:10;}
 .lock-overlay.show{display:flex;}
 .lock-overlay button{background:rgba(15,23,42,.9);color:#fff;border:1px solid #334155;padding:10px 18px;border-radius:999px;font-size:14px;font-weight:600;cursor:pointer;}
@@ -417,7 +434,59 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
   if (lockBtn && lockOv) lockBtn.addEventListener('click', function(){ lockOv.classList.add('show'); });
   if (unlockBtn && lockOv) unlockBtn.addEventListener('click', function(){ lockOv.classList.remove('show'); });
   var speed = document.getElementById('speedSel');
-  if (speed) speed.addEventListener('change', function(){ vid.playbackRate = parseFloat(speed.value) || 1; });
+  var fsSpeed = document.getElementById('fsSpeed');
+  var playerWrap = document.getElementById('playerWrap');
+  var fsToggle = document.getElementById('fsToggleBtn');
+  var fsBar = document.getElementById('fsBar');
+  var osd = document.getElementById('osd'), osdTimer = null;
+
+  function showOSD(msg){
+    if (!osd) return;
+    osd.textContent = msg;
+    osd.classList.add('show');
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(function(){ osd.classList.remove('show'); }, 1100);
+  }
+  function fmtTime(t){
+    t = Math.max(0, Math.floor(t || 0));
+    var h = Math.floor(t/3600), m = Math.floor((t%%3600)/60), s = t%%60;
+    return (h ? h+':' : '') + (h && m<10 ? '0' : '') + m + ':' + (s<10 ? '0' : '') + s;
+  }
+  function applySpeed(val){
+    var v = parseFloat(val) || 1;
+    vid.playbackRate = v;
+    if (speed) speed.value = String(v);
+    if (fsSpeed) fsSpeed.value = String(v);
+    showOSD('⚡ ' + v + 'x');
+  }
+  if (speed) speed.addEventListener('change', function(){ applySpeed(speed.value); });
+  if (fsSpeed) fsSpeed.addEventListener('change', function(){ applySpeed(fsSpeed.value); });
+
+  function toggleWrapFullscreen(){
+    var target = playerWrap || vid;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } else {
+      if (target.requestFullscreen) target.requestFullscreen();
+      else if (target.webkitRequestFullscreen) target.webkitRequestFullscreen();
+    }
+  }
+  if (fsToggle) fsToggle.addEventListener('click', toggleWrapFullscreen);
+  vid.addEventListener('dblclick', function(e){ e.preventDefault(); toggleWrapFullscreen(); });
+
+  // Auto-hide top-right overlay bar when mouse is idle
+  if (playerWrap && fsBar) {
+    var idleTimer = null;
+    function wakeBar(){
+      fsBar.classList.remove('idle');
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(function(){ if (!vid.paused) fsBar.classList.add('idle'); }, 2500);
+    }
+    ['mousemove','touchstart','click'].forEach(function(ev){ playerWrap.addEventListener(ev, wakeBar, {passive:true}); });
+    vid.addEventListener('pause', wakeBar);
+    vid.addEventListener('play', wakeBar);
+  }
 
   // Double-tap left/right +-10s seek
   var lastTap = 0;
@@ -427,20 +496,25 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     var now = Date.now();
     if (now - lastTap < 280) {
       var x = e.changedTouches[0].clientX, rect = vid.getBoundingClientRect();
-      if (x < rect.left + rect.width * 0.4) { vid.currentTime = Math.max(0, vid.currentTime - 10); flash('flashL'); }
-      else if (x > rect.left + rect.width * 0.6) { vid.currentTime = Math.min(vid.duration||1e9, vid.currentTime + 10); flash('flashR'); }
+      if (x < rect.left + rect.width * 0.4) { vid.currentTime = Math.max(0, vid.currentTime - 10); flash('flashL'); showOSD('⏪ ' + fmtTime(vid.currentTime)); }
+      else if (x > rect.left + rect.width * 0.6) { vid.currentTime = Math.min(vid.duration||1e9, vid.currentTime + 10); flash('flashR'); showOSD('⏩ ' + fmtTime(vid.currentTime)); }
     }
     lastTap = now;
   });
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts with live on-screen HUD (works in fullscreen too!)
+  var speeds = [0.5, 0.75, 1, 1.25, 1.5, 2];
   document.addEventListener('keydown', function(e){
     if (['INPUT','TEXTAREA','SELECT'].indexOf(document.activeElement.tagName) !== -1) return;
-    if (e.code === 'Space') { e.preventDefault(); vid.paused ? vid.play() : vid.pause(); }
-    else if (e.code === 'ArrowRight') { vid.currentTime += 10; flash('flashR'); }
-    else if (e.code === 'ArrowLeft') { vid.currentTime -= 10; flash('flashL'); }
-    else if (e.key === 'f' || e.key === 'F') { document.fullscreenElement ? document.exitFullscreen() : vid.requestFullscreen && vid.requestFullscreen(); }
-    else if (e.key === 'm' || e.key === 'M') { vid.muted = !vid.muted; }
+    if (e.code === 'Space') { e.preventDefault(); if (vid.paused) { vid.play(); showOSD('▶ Play'); } else { vid.pause(); showOSD('⏸ Pause'); } }
+    else if (e.code === 'ArrowRight') { e.preventDefault(); vid.currentTime = Math.min(vid.duration||1e9, vid.currentTime + 10); flash('flashR'); showOSD('⏩ +10s (' + fmtTime(vid.currentTime) + ')'); }
+    else if (e.code === 'ArrowLeft') { e.preventDefault(); vid.currentTime = Math.max(0, vid.currentTime - 10); flash('flashL'); showOSD('⏪ -10s (' + fmtTime(vid.currentTime) + ')'); }
+    else if (e.code === 'ArrowUp') { e.preventDefault(); vid.muted = false; vid.volume = Math.min(1, Math.round((vid.volume + 0.05)*100)/100); showOSD('🔊 ' + Math.round(vid.volume*100) + '%%'); }
+    else if (e.code === 'ArrowDown') { e.preventDefault(); vid.volume = Math.max(0, Math.round((vid.volume - 0.05)*100)/100); showOSD((vid.volume === 0 ? '🔇 ' : '🔉 ') + Math.round(vid.volume*100) + '%%'); }
+    else if (e.key === 'f' || e.key === 'F') { e.preventDefault(); toggleWrapFullscreen(); }
+    else if (e.key === 'm' || e.key === 'M') { vid.muted = !vid.muted; showOSD(vid.muted ? '🔇 Muted' : '🔊 ' + Math.round(vid.volume*100) + '%%'); }
+    else if (e.key === ']') { var i = speeds.indexOf(vid.playbackRate); applySpeed(speeds[Math.min(speeds.length-1, (i===-1?2:i)+1)]); }
+    else if (e.key === '[') { var j = speeds.indexOf(vid.playbackRate); applySpeed(speeds[Math.max(0, (j===-1?2:j)-1)]); }
   });
 
   // Client-side .srt / .vtt subtitle loader
