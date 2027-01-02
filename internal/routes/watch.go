@@ -320,6 +320,10 @@ func getWatchRoute(ctx *gin.Context) {
   <button class="btn sec sm" id="lockBtn" type="button">🔒 Lock</button>
   <button class="btn sec sm" id="nightBtn" type="button">🌙 Night</button>
   <select id="audioSel" class="btn sec sm" aria-label="Audio track" style="display:none;"><option value="">🎧 Audio (Default)</option></select>
+  <span id="remuxSeekWrap" style="display:none;align-items:center;gap:8px;flex:1 1 260px;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:4px 10px;">
+    <span id="remuxTime" style="font-size:12px;color:#cbd5e1;white-space:nowrap;">0:00 / 0:00</span>
+    <input id="remuxSeek" type="range" min="0" max="100" value="0" style="flex:1;accent-color:#2563eb;cursor:pointer;">
+  </span>
   ` + autoSubOpt + `
   <label class="btn sec sm" style="cursor:pointer;">💬 Subtitles (.srt/.vtt)<input id="subInput" type="file" accept=".srt,.vtt" style="display:none;"></label>
   <select id="speedSel" class="btn sec sm" aria-label="Playback speed">
@@ -550,14 +554,24 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     reader.readAsText(f);
   });
 
-  // Multi-audio track switcher (ffprobe + ffmpeg live remux)
+  // Multi-audio track switcher (ffprobe + ffmpeg live remux) with real duration scrubber
   var audioSel = document.getElementById('audioSel');
-  var baseOffset = 0;
+  var remuxWrap = document.getElementById('remuxSeekWrap');
+  var remuxTime = document.getElementById('remuxTime');
+  var remuxSeek = document.getElementById('remuxSeek');
+  var baseOffset = 0, realDuration = 0, seekingRemux = false;
   var curAudioURL = rel;
+  function loadRemuxAt(idx, sec, wasPaused){
+    baseOffset = Math.max(0, Math.floor(sec));
+    vid.src = '/audio/remux/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash) + '&a=' + encodeURIComponent(idx) + '&ss=' + baseOffset;
+    if (!wasPaused) vid.play().catch(function(){});
+  }
   if (audioSel) {
     var fsMsgID = %d, fsHash = %q;
     fetch('/audio/tracks/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash)).then(function(r){ return r.json(); }).then(function(d){
       var tracks = (d && d.tracks) || [];
+      realDuration = parseFloat((d && d.duration) || '0') || 0;
+      if (realDuration > 0 && remuxSeek) remuxSeek.max = String(Math.floor(realDuration));
       if (!tracks.length) return;
       var needsShow = tracks.length > 1;
       tracks.forEach(function(t){
@@ -576,16 +590,26 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
       var idx = audioSel.value;
       if (idx === '') {
         baseOffset = 0;
+        if (remuxWrap) remuxWrap.style.display = 'none';
         vid.src = curAudioURL;
         vid.addEventListener('loadedmetadata', function(){ if (target > 1) vid.currentTime = target; if (!wasPaused) vid.play().catch(function(){}); }, {once:true});
         showOSD('🎧 Default (Direct)');
       } else {
-        baseOffset = target;
-        vid.src = '/audio/remux/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash) + '&a=' + encodeURIComponent(idx) + '&ss=' + Math.floor(target);
-        if (!wasPaused) vid.play().catch(function(){});
+        if (remuxWrap && realDuration > 0) remuxWrap.style.display = 'inline-flex';
+        loadRemuxAt(idx, target, wasPaused);
         showOSD(audioSel.options[audioSel.selectedIndex].textContent);
       }
     });
+    if (remuxSeek) {
+      remuxSeek.addEventListener('input', function(){ seekingRemux = true; if (remuxTime) remuxTime.textContent = fmtTime(remuxSeek.value) + ' / ' + fmtTime(realDuration); });
+      remuxSeek.addEventListener('change', function(){ seekingRemux = false; if (audioSel.value !== '') { loadRemuxAt(audioSel.value, parseFloat(remuxSeek.value) || 0, vid.paused); showOSD('⏩ ' + fmtTime(remuxSeek.value)); } });
+    }
+    setInterval(function(){
+      if (!audioSel.value || !realDuration || seekingRemux) return;
+      var pos = baseOffset + (vid.currentTime || 0);
+      if (remuxSeek) remuxSeek.value = String(Math.min(realDuration, Math.floor(pos)));
+      if (remuxTime) remuxTime.textContent = fmtTime(pos) + ' / ' + fmtTime(realDuration);
+    }, 500);
   }
 
   // Multi-provider English auto-subtitles

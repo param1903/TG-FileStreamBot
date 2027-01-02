@@ -27,6 +27,7 @@ type audioTrack struct {
 
 type audioCacheEntry struct {
 	tracks    []audioTrack
+	duration  float64
 	expiresAt time.Time
 }
 
@@ -83,12 +84,12 @@ func fsbLocalStreamURL(messageID, hash string) string {
 	return fmt.Sprintf("http://127.0.0.1:%d/stream/%s?hash=%s", port, url.PathEscape(messageID), url.QueryEscape(hash))
 }
 
-func probeAudioTracks(ctx context.Context, messageID, hash string) []audioTrack {
+func probeAudioTracks(ctx context.Context, messageID, hash string) ([]audioTrack, float64) {
 	cacheKey := messageID + ":" + hash
 	audioMu.RLock()
 	if ce, ok := audioCache[cacheKey]; ok && time.Now().Before(ce.expiresAt) {
 		audioMu.RUnlock()
-		return ce.tracks
+		return ce.tracks, ce.duration
 	}
 	audioMu.RUnlock()
 
@@ -97,14 +98,18 @@ func probeAudioTracks(ctx context.Context, messageID, hash string) []audioTrack 
 	out, err := exec.CommandContext(pctx, "ffprobe",
 		"-v", "quiet",
 		"-print_format", "json",
+		"-show_format",
 		"-show_streams",
 		"-select_streams", "a",
 		fsbLocalStreamURL(messageID, hash),
 	).Output()
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	var payload struct {
+		Format struct {
+			Duration string `json:"duration"`
+		} `json:"format"`
 		Streams []struct {
 			CodecName string            `json:"codec_name"`
 			Channels  int               `json:"channels"`
@@ -112,8 +117,9 @@ func probeAudioTracks(ctx context.Context, messageID, hash string) []audioTrack 
 		} `json:"streams"`
 	}
 	if json.Unmarshal(out, &payload) != nil {
-		return nil
+		return nil, 0
 	}
+	dur, _ := strconv.ParseFloat(payload.Format.Duration, 64)
 	tracks := make([]audioTrack, 0, len(payload.Streams))
 	for i, s := range payload.Streams {
 		lang := ""
@@ -133,9 +139,9 @@ func probeAudioTracks(ctx context.Context, messageID, hash string) []audioTrack 
 		ttl = 5 * time.Minute
 	}
 	audioMu.Lock()
-	audioCache[cacheKey] = audioCacheEntry{tracks: tracks, expiresAt: time.Now().Add(ttl)}
+	audioCache[cacheKey] = audioCacheEntry{tracks: tracks, duration: dur, expiresAt: time.Now().Add(ttl)}
 	audioMu.Unlock()
-	return tracks
+	return tracks, dur
 }
 
 func getAudioTracksRoute(ctx *gin.Context) {
@@ -145,11 +151,11 @@ func getAudioTracksRoute(ctx *gin.Context) {
 		ctx.String(http.StatusBadRequest, "missing params")
 		return
 	}
-	tracks := probeAudioTracks(ctx.Request.Context(), msgID, hash)
+	tracks, dur := probeAudioTracks(ctx.Request.Context(), msgID, hash)
 	if tracks == nil {
 		tracks = []audioTrack{}
 	}
-	ctx.JSON(http.StatusOK, gin.H{"tracks": tracks})
+	ctx.JSON(http.StatusOK, gin.H{"tracks": tracks, "duration": dur})
 }
 
 func getAudioRemuxRoute(ctx *gin.Context) {
