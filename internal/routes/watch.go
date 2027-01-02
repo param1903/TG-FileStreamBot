@@ -293,6 +293,13 @@ func getWatchRoute(ctx *gin.Context) {
     <button id="fsToggleBtn" type="button" title="Fullscreen (F)">⛶</button>
   </div>
   <div class="lock-overlay" id="lockOverlay"><button id="unlockBtn" type="button">🔓 Tap to Unlock</button></div>
+  <div class="remux-bar" id="remuxBar">
+    <button id="rmPlay" type="button" aria-label="Play/Pause">⏸</button>
+    <span id="remuxTime">0:00 / 0:00</span>
+    <input id="remuxSeek" type="range" min="0" max="100" value="0" aria-label="Seek">
+    <button id="rmMute" type="button" aria-label="Mute">🔊</button>
+    <button id="rmFs" type="button" aria-label="Fullscreen">⛶</button>
+  </div>
   <div class="next-card" id="nextCard" style="display:none;">
     <div class="next-title">Next: <b id="nextName"></b></div>
     <div class="next-sub">Playing in <span id="nextSec">10</span>s…</div>
@@ -320,10 +327,6 @@ func getWatchRoute(ctx *gin.Context) {
   <button class="btn sec sm" id="lockBtn" type="button">🔒 Lock</button>
   <button class="btn sec sm" id="nightBtn" type="button">🌙 Night</button>
   <select id="audioSel" class="btn sec sm" aria-label="Audio track" style="display:none;"><option value="">🎧 Audio (Default)</option></select>
-  <span id="remuxSeekWrap" style="display:none;align-items:center;gap:8px;flex:1 1 260px;background:#1e293b;border:1px solid #334155;border-radius:8px;padding:4px 10px;">
-    <span id="remuxTime" style="font-size:12px;color:#cbd5e1;white-space:nowrap;">0:00 / 0:00</span>
-    <input id="remuxSeek" type="range" min="0" max="100" value="0" style="flex:1;accent-color:#2563eb;cursor:pointer;">
-  </span>
   ` + autoSubOpt + `
   <label class="btn sec sm" style="cursor:pointer;">💬 Subtitles (.srt/.vtt)<input id="subInput" type="file" accept=".srt,.vtt" style="display:none;"></label>
   <select id="speedSel" class="btn sec sm" aria-label="Playback speed">
@@ -364,6 +367,12 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
 .lock-overlay{display:none;position:absolute;inset:0;background:rgba(0,0,0,.35);align-items:flex-end;justify-content:center;padding:24px;z-index:10;}
 .lock-overlay.show{display:flex;}
 .lock-overlay button{background:rgba(15,23,42,.9);color:#fff;border:1px solid #334155;padding:10px 18px;border-radius:999px;font-size:14px;font-weight:600;cursor:pointer;}
+.remux-bar{display:none;position:absolute;left:0;right:0;bottom:0;align-items:center;gap:10px;padding:10px 14px;background:linear-gradient(to top,rgba(0,0,0,.86),rgba(0,0,0,.45),transparent);z-index:11;transition:opacity .25s;}
+.remux-bar.show{display:flex;}
+.remux-bar.idle{opacity:0;pointer-events:none;}
+.remux-bar button{background:none;border:0;color:#fff;font-size:16px;cursor:pointer;padding:4px 6px;line-height:1;}
+.remux-bar span{font-size:12.5px;color:#f1f5f9;font-variant-numeric:tabular-nums;white-space:nowrap;}
+.remux-bar input[type=range]{flex:1;accent-color:#3b82f6;cursor:pointer;height:4px;}
 .next-card{position:absolute;right:16px;bottom:62px;background:rgba(15,23,42,.94);border:1px solid #334155;border-radius:12px;padding:14px 16px;max-width:290px;z-index:9;}
 .next-title{font-size:13px;margin-bottom:4px;}.next-sub{font-size:12px;color:#94a3b8;margin-bottom:10px;}.next-actions{display:flex;gap:8px;}
 .tools,.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;}
@@ -497,8 +506,9 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     var idleTimer = null;
     function wakeBar(){
       fsBar.classList.remove('idle');
+      if (remuxBar) remuxBar.classList.remove('idle');
       clearTimeout(idleTimer);
-      idleTimer = setTimeout(function(){ if (!vid.paused) fsBar.classList.add('idle'); }, 2500);
+      idleTimer = setTimeout(function(){ if (!vid.paused) { fsBar.classList.add('idle'); if (remuxBar) remuxBar.classList.add('idle'); } }, 2500);
     }
     ['mousemove','touchstart','click'].forEach(function(ev){ playerWrap.addEventListener(ev, wakeBar, {passive:true}); });
     vid.addEventListener('pause', wakeBar);
@@ -554,18 +564,32 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     reader.readAsText(f);
   });
 
-  // Multi-audio track switcher (ffprobe + ffmpeg live remux) with real duration scrubber
+  // Multi-audio track switcher (ffprobe + ffmpeg live remux) with native-style overlay bar
   var audioSel = document.getElementById('audioSel');
-  var remuxWrap = document.getElementById('remuxSeekWrap');
+  var remuxBar = document.getElementById('remuxBar');
+  var rmPlay = document.getElementById('rmPlay');
+  var rmMute = document.getElementById('rmMute');
+  var rmFs = document.getElementById('rmFs');
   var remuxTime = document.getElementById('remuxTime');
   var remuxSeek = document.getElementById('remuxSeek');
   var baseOffset = 0, realDuration = 0, seekingRemux = false;
   var curAudioURL = rel;
+  function syncRemuxIcons(){
+    if (rmPlay) rmPlay.textContent = vid.paused ? '▶' : '⏸';
+    if (rmMute) rmMute.textContent = (vid.muted || vid.volume === 0) ? '🔇' : '🔊';
+  }
   function loadRemuxAt(idx, sec, wasPaused){
     baseOffset = Math.max(0, Math.floor(sec));
     vid.src = '/audio/remux/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash) + '&a=' + encodeURIComponent(idx) + '&ss=' + baseOffset;
     if (!wasPaused) vid.play().catch(function(){});
+    syncRemuxIcons();
   }
+  if (rmPlay) rmPlay.addEventListener('click', function(){ if (vid.paused) vid.play().catch(function(){}); else vid.pause(); syncRemuxIcons(); });
+  if (rmMute) rmMute.addEventListener('click', function(){ vid.muted = !vid.muted; syncRemuxIcons(); });
+  if (rmFs) rmFs.addEventListener('click', toggleWrapFullscreen);
+  vid.addEventListener('click', function(){ if (audioSel && audioSel.value !== '') { if (vid.paused) vid.play().catch(function(){}); else vid.pause(); syncRemuxIcons(); } });
+  vid.addEventListener('play', syncRemuxIcons);
+  vid.addEventListener('pause', syncRemuxIcons);
   if (audioSel) {
     var fsMsgID = %d, fsHash = %q;
     fetch('/audio/tracks/' + fsMsgID + '?hash=' + encodeURIComponent(fsHash)).then(function(r){ return r.json(); }).then(function(d){
@@ -590,12 +614,14 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
       var idx = audioSel.value;
       if (idx === '') {
         baseOffset = 0;
-        if (remuxWrap) remuxWrap.style.display = 'none';
+        vid.controls = true;
+        if (remuxBar) remuxBar.classList.remove('show');
         vid.src = curAudioURL;
         vid.addEventListener('loadedmetadata', function(){ if (target > 1) vid.currentTime = target; if (!wasPaused) vid.play().catch(function(){}); }, {once:true});
         showOSD('🎧 Default (Direct)');
       } else {
-        if (remuxWrap && realDuration > 0) remuxWrap.style.display = 'inline-flex';
+        vid.controls = false;
+        if (remuxBar) { remuxBar.classList.add('show'); remuxBar.classList.remove('idle'); }
         loadRemuxAt(idx, target, wasPaused);
         showOSD(audioSel.options[audioSel.selectedIndex].textContent);
       }
