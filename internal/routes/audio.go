@@ -174,7 +174,7 @@ func getAudioRemuxRoute(ctx *gin.Context) {
 		startSec = 0
 	}
 
-	args := []string{"-loglevel", "error", "-nostdin"}
+	args := []string{"-loglevel", "error", "-nostdin", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2", "-thread_queue_size", "1024"}
 	if startSec > 0.5 {
 		args = append(args, "-ss", fmt.Sprintf("%.2f", startSec), "-noaccurate_seek")
 	}
@@ -212,7 +212,7 @@ func getAudioRemuxRoute(ctx *gin.Context) {
 	ctx.Header("Cache-Control", "no-store")
 	ctx.Status(http.StatusOK)
 
-	buf := make([]byte, 64*1024)
+	buf := make([]byte, 256*1024)
 	flusher, _ := ctx.Writer.(http.Flusher)
 	for {
 		n, rerr := stdout.Read(buf)

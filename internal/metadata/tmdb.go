@@ -89,12 +89,24 @@ func Fetch(ctx context.Context, filename, tmdbKey, omdbKey string) *Info {
 
 	ttl := 24 * time.Hour
 	if info == nil {
-		ttl = 30 * time.Minute
+		ttl = 30 * time.Second
 	}
 	cacheMu.Lock()
 	memCache[cacheKey] = cacheEntry{info: info, expiresAt: time.Now().Add(ttl)}
 	cacheMu.Unlock()
 	return info
+}
+
+func httpDoRetry(ctx context.Context, req *http.Request) (*http.Response, error) {
+	resp, err := httpClient.Do(req)
+	if err == nil {
+		return resp, nil
+	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
+	time.Sleep(150 * time.Millisecond)
+	return httpClient.Do(req.Clone(ctx))
 }
 
 func fetchTMDB(ctx context.Context, title, year string, isTV bool, apiKey string) *Info {
@@ -117,7 +129,7 @@ func fetchTMDB(ctx context.Context, title, year string, isTV bool, apiKey string
 	if err != nil {
 		return nil
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := httpDoRetry(ctx, req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			_ = resp.Body.Close()
@@ -168,7 +180,7 @@ func fetchTMDB(ctx context.Context, title, year string, isTV bool, apiKey string
 	detailURL := fmt.Sprintf("https://api.themoviedb.org/3/%s/%d?api_key=%s&append_to_response=credits,external_ids", mediaType, top.ID, url.QueryEscape(apiKey))
 	dreq, err := http.NewRequestWithContext(ctx, http.MethodGet, detailURL, nil)
 	if err == nil {
-		dresp, derr := httpClient.Do(dreq)
+		dresp, derr := httpDoRetry(ctx, dreq)
 		if derr == nil && dresp.StatusCode == http.StatusOK {
 			defer dresp.Body.Close()
 			var dr struct {
@@ -224,7 +236,7 @@ func fetchOMDb(ctx context.Context, title, year string, isTV bool, apiKey string
 	if err != nil {
 		return nil
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := httpDoRetry(ctx, req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			_ = resp.Body.Close()

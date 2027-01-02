@@ -223,6 +223,10 @@ func getWatchRoute(ctx *gin.Context) {
 		metaHTML = fmt.Sprintf(`<section class="meta-card">%s<div class="meta-body"><h2>%s</h2><div class="chips">%s%s</div><p class="plot">%s</p>%s</div></section>`,
 			poster, html.EscapeString(info.Title), chips.String(), imdbBtn, html.EscapeString(info.Plot), castHTML)
 	}
+	if imdbID == "" && (strings.HasPrefix(mimeType, "video/") || strings.HasPrefix(mimeType, "audio/")) {
+		title, year, isTV := metadata.ParseTitle(file.FileName)
+		imdbID = resolveIMDbFallback(ctx.Request.Context(), title, year, isTV)
+	}
 
 	// Optional playlist episodes panel + next episode URL
 	episodesHTML := ""
@@ -277,7 +281,7 @@ func getWatchRoute(ctx *gin.Context) {
 	switch {
 	case isVideo:
 		playerHTML = fmt.Sprintf(`<div class="player-wrap" id="playerWrap">
-  <video id="vid" controls autoplay playsinline preload="metadata" crossorigin="anonymous">
+  <video id="vid" controls autoplay playsinline preload="auto" crossorigin="anonymous">
     <source src="%s" type="%s">
     Your browser cannot play this format inline. Use VLC, IINA, or MX Player below.
   </video>
@@ -377,7 +381,9 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
 .remux-bar.idle{opacity:0;pointer-events:none;}
 .remux-bar button{background:none;border:0;color:#fff;font-size:16px;cursor:pointer;padding:4px 6px;line-height:1;}
 .remux-bar span{font-size:12.5px;color:#f1f5f9;font-variant-numeric:tabular-nums;white-space:nowrap;}
-.remux-bar input[type=range]{flex:1;accent-color:#3b82f6;cursor:pointer;height:4px;}
+.remux-bar input[type=range]{flex:1;-webkit-appearance:none;appearance:none;background:rgba(255,255,255,.22);border-radius:999px;cursor:pointer;height:5px;outline:none;}
+.remux-bar input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;border-radius:50%%;background:#3b82f6;border:2px solid #fff;box-shadow:0 0 4px rgba(0,0,0,.45);}
+.remux-bar input[type=range]::-moz-range-thumb{width:13px;height:13px;border-radius:50%%;background:#3b82f6;border:2px solid #fff;box-shadow:0 0 4px rgba(0,0,0,.45);}
 .vol-wrap{display:inline-flex;align-items:center;gap:0;}
 .vol-wrap #rmVol{width:0;opacity:0;padding:0;margin:0;flex:0 0 auto;pointer-events:none;transition:width .2s ease,opacity .2s ease,margin .2s ease;}
 .vol-wrap:hover #rmVol,.vol-wrap:focus-within #rmVol{width:74px;opacity:1;margin:0 4px 0 2px;pointer-events:auto;}
@@ -684,7 +690,20 @@ video::cue{background:rgba(0,0,0,.72);color:#fff;font-size:clamp(14px,2.2vw,20px
     setInterval(function(){
       if (!audioSel.value || !realDuration || seekingRemux) return;
       var pos = baseOffset + (vid.currentTime || 0);
-      if (remuxSeek) remuxSeek.value = String(Math.min(realDuration, Math.floor(pos)));
+      var bufEnd = pos;
+      try {
+        if (vid.buffered && vid.buffered.length) {
+          bufEnd = baseOffset + vid.buffered.end(vid.buffered.length - 1);
+        }
+      } catch(e){}
+      if (remuxSeek) {
+        remuxSeek.value = String(Math.min(realDuration, Math.floor(pos)));
+        var pp = Math.max(0, Math.min(100, (pos / realDuration) * 100));
+        var bp = Math.max(pp, Math.min(100, (bufEnd / realDuration) * 100));
+        remuxSeek.style.background = 'linear-gradient(to right,#3b82f6 0%%,#3b82f6 ' + pp.toFixed(2) + '%%,rgba(255,255,255,.55) ' + pp.toFixed(2) + '%%,rgba(255,255,255,.55) ' + bp.toFixed(2) + '%%,rgba(255,255,255,.22) ' + bp.toFixed(2) + '%%)';
+        var ahead = Math.max(0, Math.floor(bufEnd - pos));
+        remuxSeek.title = ahead > 0 ? ('Buffered +' + fmtTime(ahead) + ' ahead') : 'Buffering…';
+      }
       if (remuxTime) remuxTime.textContent = fmtTime(pos) + ' / ' + fmtTime(realDuration);
     }, 500);
   }

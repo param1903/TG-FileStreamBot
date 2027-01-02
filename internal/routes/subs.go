@@ -267,3 +267,55 @@ func getSubsVTTRoute(ctx *gin.Context) {
 	ctx.Header("Cache-Control", "public, max-age=3600")
 	ctx.Data(http.StatusOK, "text/vtt; charset=utf-8", []byte(srtToVTT(string(body))))
 }
+
+// resolveIMDbFallback looks up an IMDb ID via Cinemeta (zero-key) when TMDB is unreachable.
+func resolveIMDbFallback(ctx context.Context, title, year string, isTV bool) string {
+	title = strings.TrimSpace(title)
+	if len(title) < 2 {
+		return ""
+	}
+	kind := "movie"
+	if isTV {
+		kind = "series"
+	}
+	qURL := fmt.Sprintf("https://v3-cinemeta.strem.io/catalog/%s/top/search=%s.json", kind, url.PathEscape(title))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, qURL, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := subClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return ""
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Metas []struct {
+			ID          string `json:"id"`
+			IMDbID      string `json:"imdb_id"`
+			ReleaseInfo string `json:"releaseInfo"`
+		} `json:"metas"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&payload) != nil {
+		return ""
+	}
+	first := ""
+	for _, m := range payload.Metas {
+		id := extractIMDbID(m.IMDbID)
+		if id == "" {
+			id = extractIMDbID(m.ID)
+		}
+		if id == "" {
+			continue
+		}
+		if first == "" {
+			first = id
+		}
+		if year == "" || strings.HasPrefix(m.ReleaseInfo, year) {
+			return id
+		}
+	}
+	return first
+}
