@@ -27,6 +27,8 @@ func (e *allRoutes) LoadExtras(r *Route) {
 	r.Engine.GET("/watch/:messageID", getWatchRoute)
 	r.Engine.HEAD("/watch/:messageID", getWatchRoute)
 	r.Engine.GET("/playlist/:playlistID", getPlaylistRoute)
+	r.Engine.GET("/subs/search", getSubsSearchRoute)
+	r.Engine.GET("/subs/vtt", getSubsVTTRoute)
 }
 
 func clientIP(ctx *gin.Context) string {
@@ -190,7 +192,10 @@ func getWatchRoute(ctx *gin.Context) {
 
 	// Optional TMDB/OMDb metadata card
 	metaHTML := ""
+	imdbID := ""
+	subSeason, subEp := parseSeasonEp(file.FileName)
 	if info := metadata.Fetch(ctx.Request.Context(), file.FileName, config.ValueOf.TMDBAPIKey, config.ValueOf.OMDBAPIKey); info != nil {
+		imdbID = extractIMDbID(info.IMDbURL)
 		poster := ""
 		if info.PosterURL != "" {
 			poster = fmt.Sprintf(`<img class="poster" src="%s" alt="%s">`, html.EscapeString(info.PosterURL), html.EscapeString(info.Title))
@@ -304,10 +309,15 @@ func getWatchRoute(ctx *gin.Context) {
 
 	videoTools := ""
 	if isVideo {
+		autoSubOpt := ""
+		if imdbID != "" {
+			autoSubOpt = `<select id="autoSubSel" class="btn sec sm" aria-label="English auto subtitles"><option value="">🌐 Auto Subs (EN)…</option></select>`
+		}
 		videoTools = `<div class="tools">
   <button class="btn sec sm" id="pipBtn" type="button">📺 PiP</button>
   <button class="btn sec sm" id="lockBtn" type="button">🔒 Lock</button>
   <button class="btn sec sm" id="nightBtn" type="button">🌙 Night</button>
+  ` + autoSubOpt + `
   <label class="btn sec sm" style="cursor:pointer;">💬 Subtitles (.srt/.vtt)<input id="subInput" type="file" accept=".srt,.vtt" style="display:none;"></label>
   <select id="speedSel" class="btn sec sm" aria-label="Playback speed">
     <option value="0.5">0.5x</option><option value="0.75">0.75x</option>
@@ -537,6 +547,37 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
     reader.readAsText(f);
   });
 
+  // Multi-provider English auto-subtitles
+  var autoSubSel = document.getElementById('autoSubSel');
+  var imdbID = %q, subSeason = %d, subEp = %d;
+  if (autoSubSel && imdbID) {
+    var qs = '/subs/search?imdb=' + encodeURIComponent(imdbID) + (subSeason > 0 && subEp > 0 ? '&s=' + subSeason + '&e=' + subEp : '');
+    fetch(qs).then(function(r){ return r.json(); }).then(function(d){
+      var list = (d && d.subtitles) || [];
+      if (!list.length) { autoSubSel.options[0].textContent = '🌐 No EN subs found'; return; }
+      autoSubSel.options[0].textContent = '🌐 Auto Subs (' + list.length + ' EN)';
+      list.forEach(function(item){
+        var opt = document.createElement('option');
+        opt.value = item.url;
+        opt.textContent = item.label || item.provider || 'English';
+        autoSubSel.appendChild(opt);
+      });
+    }).catch(function(){ autoSubSel.options[0].textContent = '🌐 Subs unavailable'; });
+    autoSubSel.addEventListener('change', function(){
+      var prev = vid.querySelector('track[data-auto="1"]');
+      if (prev) prev.remove();
+      var u = autoSubSel.value;
+      if (!u) return;
+      var track = document.createElement('track');
+      track.kind = 'subtitles'; track.label = autoSubSel.options[autoSubSel.selectedIndex].textContent;
+      track.srclang = 'en'; track.default = true; track.setAttribute('data-auto', '1');
+      track.src = '/subs/vtt?u=' + encodeURIComponent(u);
+      vid.appendChild(track);
+      track.addEventListener('load', function(){ if (vid.textTracks.length) vid.textTracks[vid.textTracks.length-1].mode = 'showing'; });
+      showOSD('💬 ' + track.label);
+    });
+  }
+
   // Auto next-episode countdown
   var nextUrl = %q, nextTitle = %q;
   if (nextUrl) {
@@ -557,7 +598,7 @@ video{width:100%%;max-height:76vh;display:block;background:#000;}
 		playerHTML, videoTools, codecHint,
 		html.EscapeString(dlPath), html.EscapeString(streamPath), html.EscapeString(streamPath),
 		metaHTML, episodesHTML,
-		streamPath, messageID, nextURL, nextTitle,
+		streamPath, messageID, imdbID, subSeason, subEp, nextURL, nextTitle,
 	)
 	ctx.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
 }
